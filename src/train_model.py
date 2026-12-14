@@ -1,4 +1,5 @@
-"""Train the value model and compare it with the naive and ridge baselines."""
+"""Train the value model and check, window by window, that it beats the naive baseline."""
+import json
 from pathlib import Path
 
 import joblib
@@ -8,7 +9,6 @@ from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
@@ -18,8 +18,8 @@ PROCESSED_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 
 TARGET = "market_value_in_eur"
-TEST_SNAPSHOTS = 4  # two years
-LOW_MINUTES = 900
+BACKTEST_WINDOWS = 4  # two years, one window at a time
+MIN_WINDOWS_WON = 3   # the model must beat naive on MAE in at least this many of them
 
 
 def load_dataset() -> pd.DataFrame:
@@ -77,52 +77,104 @@ def fit_bundle(df: pd.DataFrame) -> dict:
     }
 
 
-def report(name: str, y_true_log, y_pred_log, low_mask, windows) -> None:
-    y_true_log, y_pred_log = np.asarray(y_true_log), np.asarray(y_pred_log)
-    low_mask, windows = np.asarray(low_mask), np.asarray(windows)
-    true_eur, pred_eur = np.expm1(y_true_log), np.expm1(y_pred_log)
-    ape = np.abs(pred_eur - true_eur) / true_eur * 100
-    per_window = "   ".join(
-        f"{w}: {np.median(ape[windows == w]):5.1f}%" for w in ("summer", "winter")
+def errors(y_true, y_pred) -> dict:
+    """Median % error and mean absolute error, both in EUR."""
+    y_true, y_pred = np.asarray(y_true, dtype=float), np.asarray(y_pred, dtype=float)
+    if len(y_true) == 0:
+        return {"median_pct": None, "mae_eur": None}
+    return {
+        "median_pct": float(np.median(np.abs(y_pred - y_true) / y_true * 100)),
+        "mae_eur": float(np.mean(np.abs(y_pred - y_true))),
+    }
+
+
+def score_window(test_df: pd.DataFrame, predictions: dict) -> dict:
+    """Every model scored on the same rows: the ones with a previous value, where naive exists.
+
+    Rows without a previous value can only be predicted by the models, so they get their own line.
+    """
+    y = test_df[TARGET].to_numpy()
+    has_prev = test_df["log_prev_value"].notna().to_numpy()
+    preds = {"naive": np.expm1(test_df["log_prev_value"].to_numpy()), **predictions}
+
+    result = {
+        "rows": int(len(test_df)),
+        "rows_with_prev": int(has_prev.sum()),
+        "with_prev": {name: errors(y[has_prev], p[has_prev]) for name, p in preds.items()},
+        "without_prev": {name: errors(y[~has_prev], p[~has_prev])
+                         for name, p in predictions.items()},
+    }
+    gbm, naive = result["with_prev"]["gbm"], result["with_prev"]["naive"]
+    result["gbm_beats_naive_mae"] = bool(has_prev.any() and gbm["mae_eur"] < naive["mae_eur"])
+    return result
+
+
+def quality_gate(windows: list) -> dict:
+    won = sum(w["gbm_beats_naive_mae"] for w in windows)
+    return {"windows_won": won, "windows": len(windows), "required": MIN_WINDOWS_WON,
+            "passed": won >= MIN_WINDOWS_WON}
+
+
+def backtest(df: pd.DataFrame, n_windows: int = BACKTEST_WINDOWS) -> list:
+    """Train on every snapshot before the test window, test on that window only."""
+    snapshots = sorted(df["snapshot_date"].unique())
+    results = []
+    for snapshot in snapshots[-n_windows:]:
+        train_df, test_df = df[df["snapshot_date"] < snapshot], df[df["snapshot_date"] == snapshot]
+        ridge = build_ridge().fit(train_df[FEATURE_COLUMNS], np.log1p(train_df[TARGET]))
+        predictions = {
+            "ridge": np.expm1(ridge.predict(test_df[FEATURE_COLUMNS])),
+            "gbm": predict_values(fit_bundle(train_df), test_df).to_numpy(),
+        }
+        window = score_window(test_df, predictions)
+        window["snapshot"] = f"{pd.Timestamp(snapshot):%Y-%m-%d}"
+        window["window"] = test_df["window"].iloc[0]
+        results.append(window)
+    return results
+
+
+def print_window(w: dict) -> None:
+    cells = "   ".join(
+        f"{name} {e['median_pct']:5.1f}% / {e['mae_eur'] / 1e6:5.2f}M"
+        for name, e in w["with_prev"].items()
     )
-    print(f"{name:<7} R^2(log) {r2_score(y_true_log, y_pred_log):6.3f}   "
-          f"MAE {mean_absolute_error(true_eur, pred_eur):>12,.0f} EUR   "
-          f"median error {np.median(ape):5.1f}%   "
-          f"<{LOW_MINUTES} min: {np.median(ape[low_mask]):5.1f}%   {per_window}")
+    no_prev = w["without_prev"]["gbm"]["median_pct"]
+    no_prev_text = f"{no_prev:5.1f}%" if no_prev is not None else "    -"
+    verdict = "gbm wins" if w["gbm_beats_naive_mae"] else "NAIVE WINS"
+    print(f"{w['snapshot']} {w['window']:<6} {w['rows_with_prev']:>4} rows   {cells}   "
+          f"| no prev value: {w['rows'] - w['rows_with_prev']:>3} rows, gbm {no_prev_text}   {verdict}")
 
 
 def main():
     df = load_dataset()
+    print(f"{len(df)} rows, snapshots {df['snapshot_date'].min():%Y-%m-%d} .. "
+          f"{df['snapshot_date'].max():%Y-%m-%d}")
+    print(f"Backtest: last {BACKTEST_WINDOWS} windows, each trained only on the snapshots before it.")
+    print("Median % error / MAE, all models on the same rows (players with a previous value):\n")
 
-    snapshots = sorted(df["snapshot_date"].unique())
-    test_start = snapshots[-TEST_SNAPSHOTS]
-    train_df, test_df = df[df["snapshot_date"] < test_start], df[df["snapshot_date"] >= test_start]
-    y_train, y_test = np.log1p(train_df[TARGET]), np.log1p(test_df[TARGET])
-    low = (test_df["minutes_12m"] < LOW_MINUTES).to_numpy()
-    windows = test_df["window"].to_numpy()
+    windows = backtest(df)
+    for w in windows:
+        print_window(w)
 
-    print(f"Train: snapshots {snapshots[0]:%Y-%m-%d} .. {train_df['snapshot_date'].max():%Y-%m-%d}, "
-          f"{len(train_df)} rows")
-    print(f"Test:  snapshots {test_start:%Y-%m-%d} .. {snapshots[-1]:%Y-%m-%d}, {len(test_df)} rows "
-          f"({low.sum()} with <{LOW_MINUTES} min in the last 12 months)")
-    print(f"Median value in test set: {np.median(test_df[TARGET]):,.0f} EUR\n")
-    print("Median % error overall, for players with few minutes, and per window:")
-
-    has_prev = test_df["log_prev_value"].notna().to_numpy()
-    report("naive*", y_test[has_prev], test_df["log_prev_value"][has_prev], low[has_prev], windows[has_prev])
-
-    ridge = build_ridge().fit(train_df[FEATURE_COLUMNS], y_train)
-    report("ridge", y_test, ridge.predict(test_df[FEATURE_COLUMNS]), low, windows)
-
-    bundle = fit_bundle(train_df)
-    report("gbm", y_test, np.log1p(predict_values(bundle, test_df)), low, windows)
-    print(f"\n* naive is only scored on the {has_prev.sum()} test rows that have a previous value.")
+    gate = quality_gate(windows)
+    print(f"\nQuality gate: gbm beats naive on MAE in {gate['windows_won']}/{gate['windows']} windows "
+          f"(needs {gate['required']}): {'PASSED' if gate['passed'] else 'FAILED'}")
 
     final = fit_bundle(df)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     model_path = MODELS_DIR / "value_model.joblib"
     joblib.dump(final, model_path)
     print(f"Final model (all {len(df)} rows) saved to {model_path}")
+
+    metrics = {
+        "trained_on_rows": int(len(df)),
+        "last_snapshot": f"{df['snapshot_date'].max():%Y-%m-%d}",
+        "quality_gate": gate,
+        "backtest": windows,
+    }
+    metrics_path = MODELS_DIR / "metrics.json"
+    metrics_path.write_text(json.dumps(metrics, indent=2))
+    print(f"Metrics saved to {metrics_path}")
 
 
 if __name__ == "__main__":
