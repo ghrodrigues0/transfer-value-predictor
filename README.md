@@ -2,10 +2,13 @@
 
 **Live demo:** https://pl-transfer-value-predictor.streamlit.app/
 
-Predicts a Premier League player's Transfermarkt market value from the last
-two years of club football, age, position and the player's market-value
-history, using gradient boosting, and compares the prediction against the
-player's actual market value.
+Estimates a Premier League player's next Transfermarkt valuation (at the
+opening of the next transfer window) from the last two years of club
+football, age, position and the player's market-value history, using
+gradient boosting, and compares it with the player's current Transfermarkt
+value. It is an estimate of Transfermarkt's number, not of a transfer fee:
+a gap means "the model expects Transfermarkt to move", not "this player is
+a bargain".
 
 ## Data source
 
@@ -93,10 +96,18 @@ A tree model on the value itself can't predict above the values it saw in
 whole groups of players, which pulled Haaland down to ~127M; predicting the
 change relative to his own previous value doesn't have that ceiling.
 
-`train_model.py` validates by time (trains on older snapshots, tests on
-the two most recent) and prints two baselines next to it: "naive" (the
-previous value unchanged) and a Ridge regression on the same features. If
-the model doesn't beat "naive", it isn't adding anything.
+`train_model.py` backtests the last four windows one at a time: for each
+one it trains only on the snapshots before it and scores three models on
+the same rows (players with a previous value): "naive" (the previous value
+unchanged), a Ridge regression and the gradient boosting model. Players
+without a previous value get their own line, since naive can't predict
+them (expect 50 to 90% error there).
+
+Quality gate: the model must beat naive on MAE in at least 3 of the 4
+windows. MAE rather than median % error because it weighs expensive
+players more, and because in some windows (July 2024) Transfermarkt barely
+updated values, so naive wins on the median by standing still. The results
+go to `models/metrics.json`.
 
 ## Setup
 
@@ -186,24 +197,36 @@ features: on past snapshots they would leak the future.
 
 - `.github/workflows/tests.yml` runs the tests on every push.
 - `.github/workflows/monthly-model.yml` runs on the 2nd of every month (or
-  from the "Run workflow" button in the Actions tab): it downloads the data,
-  rebuilds the datasets, trains the model and uploads `value_model.joblib`,
-  `current_squad.csv` and `international_caps.csv` to the `model-latest`
-  GitHub release. It never pushes commits; the release notes hold that
-  month's `train_model.py` report.
+  from the "Run workflow" button in the Actions tab):
+  1. downloads the last release's caps history and data date;
+  2. downloads the data and adds the caps that changed to that history;
+  3. stops if the newest match in the data is no newer than the last
+     release's (`src/check_release.py fresh`), unless "force" is ticked;
+  4. rebuilds the datasets and trains the model;
+  5. fails, publishing nothing, if the model misses the quality gate
+     (`src/check_release.py gate`);
+  6. uploads `value_model.joblib`, `metrics.json`, `current_squad.csv`,
+     `international_caps.csv` and `source_date.txt` to the `model-latest`
+     GitHub release.
+
+  It never pushes commits; the release notes hold that run's
+  `train_model.py` report.
 - `app.py` uses the local files if they exist (after running the pipeline
-  yourself) and otherwise downloads them from that release, so the hosted
-  app needs no data in the repo.
+  yourself) and otherwise downloads them from that release into
+  `.release_cache/`, so the hosted app needs no data in the repo. It checks
+  the release's `source_date.txt` once an hour and loads the new model when
+  it changes, without a restart.
 
 Hosting: [Streamlit Community Cloud](https://share.streamlit.io), pointing
 at `app.py` on `master` with Python 3.13. Each push redeploys the app; it
 sleeps after 12 hours without visitors and wakes up on the next visit.
 
-The caps history uploaded to the release is the one the workflow updated
-that month: download it and commit it to keep `data/history/` current.
+The caps history accumulates in the release from one run to the next. To
+keep a copy in git too, download it from the release now and then and
+commit it to `data/history/`.
 
 Note: transfermarkt-datasets stopped updating in July 2026, so until it
-resumes each monthly run republishes the same data.
+resumes the monthly runs find no new data and publish nothing.
 
 ## National-team history
 
@@ -224,8 +247,10 @@ numbers changed, so the file stays small). `international_history.caps_as_of()`
 reads that history "as of" any snapshot: caps, international goals and caps
 gained in the last 12 months.
 
-Run `download_data.py` regularly (monthly is enough) and commit the history
-file: unlike `data/raw/` and `data/processed/` it can't be regenerated.
+The monthly workflow records it and keeps it in the release (see above).
+Commit a copy now and then: unlike `data/raw/` and `data/processed/` it
+can't be regenerated. `caps_as_of()` isn't used by the model yet: with one
+recorded date, every training row would be empty.
 Once it covers a couple of years of snapshots, add the three columns to
 `build_features()` and check with `train_model.py` whether they actually
 lower the error before keeping them.

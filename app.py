@@ -1,4 +1,5 @@
 """Streamlit dashboard: streamlit run app.py"""
+import json
 import sys
 from pathlib import Path
 
@@ -11,49 +12,99 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from features import predict_values  # noqa: E402
 
-SQUAD_PATH = Path(__file__).resolve().parent / "data" / "processed" / "current_squad.csv"
-MODEL_PATH = Path(__file__).resolve().parent / "models" / "value_model.joblib"
+ROOT = Path(__file__).resolve().parent
+SQUAD_PATH = ROOT / "data" / "processed" / "current_squad.csv"
+MODEL_PATH = ROOT / "models" / "value_model.joblib"
+METRICS_PATH = ROOT / "models" / "metrics.json"
+# Release files go here, one folder per version, so they never shadow your own pipeline's files.
+RELEASE_CACHE = ROOT / ".release_cache"
 
 # Published monthly by .github/workflows/monthly-model.yml
 RELEASE_URL = "https://github.com/ghrodrigues0/transfer-value-predictor/releases/download/model-latest"
+RELEASE_CHECK_SECONDS = 3600
+LOW_MINUTES = 900
 
 st.set_page_config(page_title="PL Transfer Value Predictor", layout="wide")
 
 
-def fetch_if_missing(path: Path) -> Path:
-    """Local files win (your own pipeline run); otherwise download from the release."""
-    if not path.exists():
+def using_local_files() -> bool:
+    return SQUAD_PATH.exists() and MODEL_PATH.exists()
+
+
+@st.cache_data(ttl=RELEASE_CHECK_SECONDS, show_spinner=False)
+def release_version() -> str:
+    """Date of the data behind the latest release, checked at most once an hour."""
+    try:
+        response = requests.get(f"{RELEASE_URL}/source_date.txt", timeout=10)
+        response.raise_for_status()
+        return response.text.strip()
+    except requests.RequestException:
+        return "unknown"
+
+
+def current_version() -> str:
+    """Changes whenever there is a new model: a new release, or your own retrained files."""
+    if using_local_files():
+        newest = max(SQUAD_PATH.stat().st_mtime, MODEL_PATH.stat().st_mtime)
+        return f"local-{newest:.0f}"
+    return release_version()
+
+
+def resolve(path: Path, version: str) -> Path:
+    """Local files win (your own pipeline run); otherwise this version's copy from the release."""
+    if path.exists():
+        return path
+    cached = RELEASE_CACHE / version / path.name
+    if not cached.exists():
         response = requests.get(f"{RELEASE_URL}/{path.name}", timeout=60)
         response.raise_for_status()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(response.content)
-    return path
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(response.content)
+    return cached
 
 
-@st.cache_data
-def load_data():
-    return pd.read_csv(fetch_if_missing(SQUAD_PATH))
+# The version is an argument only so that a new one misses the cache and loads the new files.
+@st.cache_data(max_entries=2, show_spinner="Loading the squad...")
+def load_data(version: str) -> pd.DataFrame:
+    return pd.read_csv(resolve(SQUAD_PATH, version))
 
 
-@st.cache_resource
-def load_model():
-    return joblib.load(fetch_if_missing(MODEL_PATH))
+@st.cache_resource(max_entries=2, show_spinner="Loading the model...")
+def load_model(version: str) -> dict:
+    return joblib.load(resolve(MODEL_PATH, version))
+
+
+@st.cache_data(max_entries=2, show_spinner=False)
+def load_metrics(version: str) -> dict | None:
+    """Backtest results from train_model.py; optional (older releases don't have them)."""
+    try:
+        return json.loads(resolve(METRICS_PATH, version).read_text())
+    except (OSError, ValueError, requests.RequestException):
+        return None
+
+
+def money(eur: float) -> str:
+    return f"€{eur:,.0f}"
+
+
+def backtest_caption(metrics: dict | None) -> str:
+    if not metrics:
+        return ""
+    last = metrics["backtest"][-1]
+    gbm, naive = last["with_prev"]["gbm"], last["with_prev"]["naive"]
+    return (
+        f" Backtest on the {last['snapshot']} window: median error {gbm['median_pct']:.1f}% "
+        f"(keeping the previous value unchanged: {naive['median_pct']:.1f}%)."
+    )
 
 
 def main():
     st.title("Premier League Transfer Value Predictor")
-    st.caption(
-        "Gradient boosting trained on historical Premier League snapshots (1 January and "
-        "1 July, the opening of each transfer window). "
-        "Features: the last 12 months of club football (per-90 rates, share of club minutes "
-        "played, days since last match), the 12 months before that, age, position and the "
-        "player's previous market value. An injured player keeps his history instead of "
-        "being judged on a few minutes."
-    )
 
+    version = current_version()
     try:
-        squad = load_data()
-        model = load_model()
+        squad = load_data(version)
+        model = load_model(version)
     except (FileNotFoundError, requests.RequestException):
         st.error(
             "No data/model found locally or in the GitHub release. Run these first, in order:\n\n"
@@ -63,20 +114,30 @@ def main():
             "python src/train_model.py\n```"
         )
         st.stop()
+    metrics = load_metrics(version)
 
+    snapshot = str(squad["snapshot_date"].iloc[0])[:10]
     st.caption(
-        f"Data snapshot: {str(squad['snapshot_date'].iloc[0])[:10]}. The source "
-        "(transfermarkt-datasets) has not been updated since July 2026."
+        f"Estimates Transfermarkt's market value on {snapshot}, the opening of the first "
+        "transfer window after the newest data. It is an estimate of Transfermarkt's valuation, "
+        "not a transfer fee: "
+        "clubs pay more or less than that depending on contract length and negotiation. "
+        "Gradient boosting trained on past Premier League windows (1 January and 1 July), from "
+        "the last two years of club football, age, position and the player's value history."
+        + backtest_caption(metrics)
     )
+    source = "your local pipeline run" if version.startswith("local-") else f"data up to {version}"
+    st.caption(f"Model and squad: {source}. The app checks for a newer release every hour.")
 
-    squad = squad.rename(columns={"market_value_in_eur": "actual_value_in_eur"})
-    squad = squad[squad["actual_value_in_eur"] > 0]
-    squad["predicted_value_in_eur"] = predict_values(model, squad)
+    squad = squad.rename(columns={"market_value_in_eur": "transfermarkt_value_in_eur"})
+    squad = squad[squad["transfermarkt_value_in_eur"] > 0]
+    squad["model_value_in_eur"] = predict_values(model, squad)
     squad["diff_pct"] = (
-        (squad["predicted_value_in_eur"] - squad["actual_value_in_eur"])
-        / squad["actual_value_in_eur"]
+        (squad["model_value_in_eur"] - squad["transfermarkt_value_in_eur"])
+        / squad["transfermarkt_value_in_eur"]
         * 100
     )
+    squad["has_history"] = squad["prev_value"].notna()
 
     col1, col2 = st.columns([1, 2])
 
@@ -85,61 +146,74 @@ def main():
         name = st.selectbox("Player", sorted(squad["name"].unique()))
         row = squad[squad["name"] == name].iloc[0]
 
-        st.metric("Predicted value", f"€{row['predicted_value_in_eur']:,.0f}")
         st.metric(
-            "Actual value",
-            f"€{row['actual_value_in_eur']:,.0f}",
-            delta=f"{row['diff_pct']:+.1f}%",
-            delta_color="inverse",
+            "Model estimate",
+            money(row["model_value_in_eur"]),
+            delta=f"{row['diff_pct']:+.1f}% vs Transfermarkt",
+            delta_color="off",
         )
+        st.metric("Current Transfermarkt value", money(row["transfermarkt_value_in_eur"]))
         st.write(
             f"Last 12 months: **{int(row['goals_12m'])}** goals, **{int(row['assists_12m'])}** assists, "
             f"**{int(row['minutes_12m'])}** minutes (**{row['availability_12m']:.0%}** of club minutes), "
             f"age **{row['age']:.1f}**, position **{row['position']}** "
             f"(snapshot {str(row['snapshot_date'])[:10]}, {row['window']} window)"
         )
-        if pd.notna(row["prev_value"]):
-            st.caption(f"Previous market value: €{row['prev_value']:,.0f}")
-        if row["minutes_12m"] < 900:
+        if row["has_history"]:
+            st.caption(f"Previous market value: {money(row['prev_value'])}")
+        else:
+            st.warning(
+                "No market value from at least six months ago, so the model can't start from "
+                "one. For players like this the backtest error is 50 to 90%: treat this "
+                "estimate as a rough guess."
+            )
+        if row["minutes_12m"] < LOW_MINUTES:
             st.caption(
-                "Under 900 minutes in the last 12 months (injury or little game time). "
-                "The prediction leans on his previous value and the season before."
+                f"Under {LOW_MINUTES} minutes in the last 12 months (injury or little game time). "
+                "The estimate leans on the previous value and the season before."
             )
 
     with col2:
-        st.subheader("Predicted vs. actual value, current squad")
+        st.subheader("Model estimate vs. Transfermarkt value, current squad")
         chart_df = squad.copy()
-        chart_df["predicted_value_in_eur"] = chart_df["predicted_value_in_eur"].clip(lower=1)
+        chart_df["model_value_in_eur"] = chart_df["model_value_in_eur"].clip(lower=1)
 
         scatter = (
             alt.Chart(chart_df)
             .mark_circle(size=60, opacity=0.6)
             .encode(
-                x=alt.X("actual_value_in_eur", scale=alt.Scale(type="log"), title="Actual value (EUR, log scale)"),
-                y=alt.Y("predicted_value_in_eur", scale=alt.Scale(type="log"), title="Predicted value (EUR, log scale)"),
+                x=alt.X("transfermarkt_value_in_eur", scale=alt.Scale(type="log"),
+                        title="Transfermarkt value (EUR, log scale)"),
+                y=alt.Y("model_value_in_eur", scale=alt.Scale(type="log"),
+                        title="Model estimate (EUR, log scale)"),
                 tooltip=[
                     alt.Tooltip("name", title="Player"),
-                    alt.Tooltip("actual_value_in_eur", title="Actual value (EUR)", format=",.0f"),
-                    alt.Tooltip("predicted_value_in_eur", title="Predicted value (EUR)", format=",.0f"),
+                    alt.Tooltip("transfermarkt_value_in_eur", title="Transfermarkt (EUR)", format=",.0f"),
+                    alt.Tooltip("model_value_in_eur", title="Model estimate (EUR)", format=",.0f"),
                 ],
             )
         )
         diag_df = pd.DataFrame({"x": [1e5, 3e8]})
         diagonal = alt.Chart(diag_df).mark_line(color="gray", strokeDash=[4, 4]).encode(x="x", y="x")
         st.altair_chart(scatter + diagonal, width="stretch")
-        st.caption("Points on the dashed line match the market exactly. Above it, the model thinks the player is undervalued.")
+        st.caption(
+            "On the dashed line the model agrees with Transfermarkt. Above it, the model expects "
+            "Transfermarkt to raise the player's value at the next update; below it, to lower it."
+        )
 
-    st.subheader("Most undervalued and overvalued, per the model")
-    ranked = squad[["name", "actual_value_in_eur", "predicted_value_in_eur", "diff_pct"]].sort_values(
-        "diff_pct", ascending=False
-    )
+    st.subheader("Where the model disagrees most with Transfermarkt")
+    st.caption("Only players with a value history: without one the estimate is too rough to rank.")
+    ranked = squad.loc[
+        squad["has_history"],
+        ["name", "transfermarkt_value_in_eur", "model_value_in_eur", "diff_pct"],
+    ].sort_values("diff_pct", ascending=False)
     ranked_column_config = {
         "name": st.column_config.TextColumn("Player"),
-        "actual_value_in_eur": st.column_config.NumberColumn("Actual value", format="€ %,d"),
-        "predicted_value_in_eur": st.column_config.NumberColumn("Predicted value", format="€ %,d"),
+        "transfermarkt_value_in_eur": st.column_config.NumberColumn("Transfermarkt value", format="€ %,d"),
+        "model_value_in_eur": st.column_config.NumberColumn("Model estimate", format="€ %,d"),
         "diff_pct": st.column_config.NumberColumn("Difference", format="%+.1f%%"),
     }
-    tab1, tab2 = st.tabs(["Most undervalued", "Most overvalued"])
+    tab1, tab2 = st.tabs(["Model above Transfermarkt", "Model below Transfermarkt"])
     with tab1:
         st.dataframe(ranked.head(15), width="stretch", hide_index=True, column_config=ranked_column_config)
     with tab2:

@@ -12,3 +12,6 @@ __pycache__/
 venv/
 .env
 .ipynb_checkpoints/
+
+# app downloads of the model-latest release
+.release_cache/
