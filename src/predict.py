@@ -1,13 +1,6 @@
-"""
-Look up a player currently in a Premier League squad and compare the
-model's predicted market value against their actual current Transfermarkt
-value.
+"""Compare predicted and actual value for a current Premier League player.
 
-Usage:
-    python src/predict.py "Bukayo Saka"
-
-Uses data/processed/current_squad.csv (built by src/build_current_squad.py)
-and models/value_model.joblib (built by src/train_model.py).
+Usage: python src/predict.py "Bukayo Saka"
 """
 import sys
 from pathlib import Path

@@ -19,8 +19,7 @@ def make_tables():
         "position": ["Attack", "Attack"],
         "sub_position": ["Centre-Forward", "Centre-Forward"],
     })
-    # Player 1 plays 10 full matches in the last 12 months; player 2 only
-    # played the year before.
+    # Player 2 only played the year before (injured).
     dates_last_year = pd.date_range("2024-09-01", periods=10, freq="14D")
     dates_year_before = pd.date_range("2023-09-01", periods=10, freq="14D")
     appearances = pd.concat([
@@ -64,8 +63,7 @@ def test_window_comes_from_snapshot_month():
 
 
 def test_previous_value_never_uses_recent_valuations():
-    # The 999M valuation is 16 days before the snapshot: it is (close to) the
-    # target, so it must not leak into the previous-value features.
+    # The 999M valuation is too close to the snapshot to be used.
     df = run()
     assert df.loc["Injured", "prev_value"] == 50_000_000
     assert df.loc["Injured", "log_max_value"] == np.log1p(50_000_000)

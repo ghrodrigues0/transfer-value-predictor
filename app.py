@@ -1,12 +1,4 @@
-"""
-Streamlit dashboard for the Premier League transfer value predictor.
-
-Run with:
-    streamlit run app.py
-
-Needs data/processed/current_squad.csv and models/value_model.joblib
-already built (see README).
-"""
+"""Streamlit dashboard: streamlit run app.py"""
 import sys
 from pathlib import Path
 

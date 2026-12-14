@@ -1,21 +1,12 @@
-"""
-Download the raw Transfermarkt tables needed for this project.
-
-Source: transfermarkt-datasets (github.com/dcaribou/transfermarkt-datasets),
-CC0 licensed, refreshed weekly. football-data.org was the original plan but
-its free tier has no player stats and no tier includes market values, so
-this uses Transfermarkt's CSV exports instead.
-
-Pulls players, appearances, player_valuations, games and competitions from
-a public R2 bucket. If that host is blocked on your network, grab
-transfermarkt-datasets.zip from the same bucket manually, or use kagglehub
-with the "davidcariboo/player-scores" dataset, and drop the CSVs in data/raw/.
-"""
+"""Download the raw Transfermarkt tables and archive international caps."""
 import gzip
 import shutil
 from pathlib import Path
 
+import pandas as pd
 import requests
+
+from international_history import HISTORY_PATH, archive
 
 BASE_URL = "https://pub-e682421888d945d684bcae8890b0ec20.r2.dev/data"
 TABLES = ["players", "appearances", "player_valuations", "games", "competitions"]
@@ -48,6 +39,13 @@ def main():
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     for table in TABLES:
         download_table(table)
+
+    # players.csv only has the latest caps: save them before the next download.
+    # Dated by the newest match in the data, not today: the source can lag behind.
+    players = pd.read_csv(RAW_DIR / "players.csv")
+    data_date = pd.read_csv(RAW_DIR / "games.csv", usecols=["date"], parse_dates=["date"])["date"].max()
+    added = archive(players, data_date)
+    print(f"International caps history ({data_date.date()}): {added} changed players recorded in {HISTORY_PATH}")
 
 
 if __name__ == "__main__":

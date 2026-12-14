@@ -1,36 +1,4 @@
-"""
-Train the market-value model and compare it against two baselines.
-
-Model: two HistGradientBoostingRegressors, combined by
-features.predict_values():
-- change model: predicts log(value) - log(previous value), i.e. how much
-  the value moves from the last known one. Used whenever a previous value
-  exists (almost always).
-- level model: predicts log1p(value) directly, for the few players with no
-  valuation history.
-
-Why predict the change and not the value itself: a tree model predicts by
-averaging training rows in a leaf, so it can never go above the values it
-has seen in groups of min_samples_leaf players. With a level target that
-pulled Haaland (200M) down to ~127M. Predicting the change relative to his
-own previous value doesn't have that ceiling.
-
-Gradient boosting handles NaN natively, so "unknown" (e.g. per-90 rates of
-a player who barely played) stays unknown instead of being turned into a
-fake zero.
-
-Baselines, so the numbers mean something:
-- naive: predict the previous market value as-is (log_prev_value). Market
-  values are very persistent, so any model must beat this to be useful.
-- ridge: linear model on the same features (median imputation + missing
-  indicators), to see how much is the features vs. the model family.
-
-Validation is by time, not a random split: train on older snapshots, test
-on the most recent TEST_SNAPSHOTS (two years: two winter, two summer), and
-report the error for each window separately. A random split lets the model see a player's
-2024 row while being tested on his 2023 row, which flatters the score.
-The saved model is then refit on every training snapshot.
-"""
+"""Train the value model and compare it with the naive and ridge baselines."""
 from pathlib import Path
 
 import joblib
@@ -50,8 +18,8 @@ PROCESSED_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 
 TARGET = "market_value_in_eur"
-TEST_SNAPSHOTS = 4  # two years of winter + summer snapshots
-LOW_MINUTES = 900  # "barely played in the last 12 months" group, the Isak case
+TEST_SNAPSHOTS = 4  # two years
+LOW_MINUTES = 900
 
 
 def load_dataset() -> pd.DataFrame:
@@ -99,8 +67,7 @@ def build_ridge() -> Pipeline:
 
 
 def fit_bundle(df: pd.DataFrame) -> dict:
-    """Fit the change model (rows with a previous value) and the level model
-    (all rows). Returns the dict that features.predict_values() expects."""
+    """Change model (vs previous value) and level model, as used by predict_values()."""
     with_prev = df[df["log_prev_value"].notna()]
     change_target = np.log1p(with_prev[TARGET]) - with_prev["log_prev_value"]
     return {

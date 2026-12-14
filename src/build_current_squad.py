@@ -1,18 +1,4 @@
-"""
-Build the lookup table used by predict.py / app.py: one row per player
-currently registered with a Premier League club, with features computed at
-the current snapshot date.
-
-Uses exactly the same feature code as the training set (src/features.py),
-so a player is described the same way at lookup time as the players the
-model learned from. The old version picked "most recent season with at least
-3 matches" and fell back to other competitions for new arrivals; the
-12-month window across club competitions makes both special cases
-unnecessary, and an injured player is no longer reduced to his few minutes.
-
-The target column is the player's current Transfermarkt value, kept for
-comparison only; the model never trains on this snapshot.
-"""
+"""Lookup set: current Premier League players, with features at the current snapshot."""
 from pathlib import Path
 
 import pandas as pd

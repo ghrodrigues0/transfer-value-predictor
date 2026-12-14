@@ -15,14 +15,15 @@ tier excludes player stats and squads, and no tier includes market values.
 ## Project layout
 
 ```
-src/download_data.py       download raw CSVs into data/raw/
-src/features.py            feature engineering shared by training and lookup
-src/build_dataset.py       build the training set (one row per PL player per snapshot)
-src/build_current_squad.py build the lookup set (one row per current PL player)
-src/train_model.py         train the model and compare it with two baselines
-src/predict.py             CLI: look up a player, predicted vs. actual value
-app.py                     Streamlit dashboard with the same lookup
-tests/                     pytest tests for the feature code
+src/download_data.py         download raw CSVs into data/raw/ and archive international caps
+src/international_history.py dated history of international caps (data/history/)
+src/features.py              feature engineering shared by training and lookup
+src/build_dataset.py         build the training set (one row per PL player per snapshot)
+src/build_current_squad.py   build the lookup set (one row per current PL player)
+src/train_model.py           train the model and compare it with two baselines
+src/predict.py               CLI: look up a player, predicted vs. actual value
+app.py                       Streamlit dashboard with the same lookup
+tests/                       pytest tests
 ```
 
 Two datasets, both built with `src/features.py` so a player is described
@@ -175,10 +176,35 @@ features: on past snapshots they would leak the future.
 - Stats from every club competition count the same: a goal in the
   Eredivisie weighs as much as one in the Premier League.
 - No contract length (there's no contract history in the data), no club
-  prestige, no national-team matches yet.
+  prestige, no national-team form yet (see below).
 - Contract length would matter most in January (a player with six months
   left can sign a pre-contract elsewhere), but there's no contract history
   in the data, so the model can't learn it without leaking the future.
+
+## National-team history
+
+The model doesn't use national-team form yet, because there's no free,
+leak-free source for it:
+
+- The Transfermarkt data only has national-team matches from AFCON 2025
+  and the 2026 World Cup: no history to train on.
+- `international_caps` in `players.csv` is today's number only; on past
+  snapshots it would leak the future.
+- API-Football's free plan only serves the 2022 to 2024 seasons, so it
+  can't feed current predictions.
+
+So `download_data.py` now records everyone's caps and goals, dated by the
+newest match in the downloaded data, in
+`data/history/international_caps.csv` (only players whose
+numbers changed, so the file stays small). `international_history.caps_as_of()`
+reads that history "as of" any snapshot: caps, international goals and caps
+gained in the last 12 months.
+
+Run `download_data.py` regularly (monthly is enough) and commit the history
+file: unlike `data/raw/` and `data/processed/` it can't be regenerated.
+Once it covers a couple of years of snapshots, add the three columns to
+`build_features()` and check with `train_model.py` whether they actually
+lower the error before keeping them.
 
 ## License
 

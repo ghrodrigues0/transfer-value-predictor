@@ -1,19 +1,4 @@
-"""
-Build the training set: one row per (Premier League player, snapshot date).
-
-Snapshots are taken twice a year, at the opening of each transfer window:
-1 January (winter) and 1 July (summer). The target is the player's
-Transfermarkt value at that date (his latest valuation in the
-TARGET_WINDOW_DAYS before it, which in practice is the December or the
-late May / June update). Without the winter snapshots the model never sees
-a mid-season valuation and does clearly worse on them (see the WINDOWS
-note in src/features.py). Features come from src/features.py and only use
-information available on the snapshot date; the previous market value is
-taken at least VALUE_LAG_DAYS earlier, so it never contains the target.
-
-A player is in a snapshot if, at that valuation, his club was in the
-Premier League.
-"""
+"""Training set: one row per Premier League player per snapshot (1 January and 1 July)."""
 from pathlib import Path
 
 import pandas as pd
@@ -22,7 +7,7 @@ from features import PREMIER_LEAGUE_ID, WINDOWS, build_features, load_raw
 
 PROCESSED_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
 
-FIRST_SNAPSHOT = pd.Timestamp("2013-07-01")  # appearances start mid-2012: one year of history first
+FIRST_SNAPSHOT = pd.Timestamp("2013-07-01")  # data starts mid-2012
 TARGET_WINDOW_DAYS = 90
 
 
@@ -33,19 +18,13 @@ def snapshot_dates(start: pd.Timestamp, end: pd.Timestamp) -> list:
 
 
 def current_snapshot(valuations: pd.DataFrame) -> pd.Timestamp:
-    """The snapshot that represents "now": the first 1 January or 1 July on
-    or after the newest valuation in the data. With data downloaded in
-    December this is the next 1 January, so lookups are for the winter
-    window; with data from June, for the summer window. It is reserved for
-    build_current_squad.py and never used for training, so lookups are
-    out-of-sample."""
+    """Next window opening after the newest data. Reserved for the current squad, never trained on."""
     newest = valuations["date"].max().normalize()
     return snapshot_dates(newest, newest + pd.DateOffset(months=7))[0]
 
 
 def snapshot_targets(valuations: pd.DataFrame, snapshot: pd.Timestamp) -> pd.DataFrame:
-    """Latest valuation in (snapshot - TARGET_WINDOW_DAYS, snapshot] for each
-    player whose club at that valuation was in the Premier League."""
+    """Latest valuation in the TARGET_WINDOW_DAYS before the snapshot, Premier League players only."""
     window = valuations[
         (valuations["date"] > snapshot - pd.Timedelta(days=TARGET_WINDOW_DAYS))
         & (valuations["date"] <= snapshot)
