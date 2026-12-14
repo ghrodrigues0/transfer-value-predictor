@@ -10,6 +10,7 @@ import requests
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+from currency import CURRENCIES, FALLBACK_RATES, fetch_rates, format_money  # noqa: E402
 from features import predict_values  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
@@ -23,6 +24,7 @@ RELEASE_CACHE = ROOT / ".release_cache"
 RELEASE_URL = "https://github.com/ghrodrigues0/transfer-value-predictor/releases/download/model-latest"
 RELEASE_CHECK_SECONDS = 3600
 LOW_MINUTES = 900
+RATES_REFRESH_SECONDS = 12 * 3600
 
 st.set_page_config(page_title="PL Transfer Value Predictor", layout="wide")
 
@@ -83,8 +85,32 @@ def load_metrics(version: str) -> dict | None:
         return None
 
 
-def money(eur: float) -> str:
-    return f"€{eur:,.0f}"
+# A failed fetch raises, and Streamlit doesn't cache exceptions: the next run tries again.
+@st.cache_data(ttl=RATES_REFRESH_SECONDS, show_spinner=False)
+def live_rates() -> tuple[dict, str]:
+    return fetch_rates(timeout=3)
+
+
+def exchange_rates() -> tuple[dict, str]:
+    """(rates per 1 EUR, a note on where they come from)."""
+    try:
+        rates, date = live_rates()
+        return rates, f"Exchange rates: European Central Bank, {date}."
+    except (requests.RequestException, ValueError):
+        return FALLBACK_RATES, "Exchange rates: approximate fixed rates (the rate service is unavailable)."
+
+
+def currency_picker() -> str:
+    """Top-right selector, like most shops and sites; the choice is kept in the URL (?currency=USD)."""
+    default = st.query_params.get("currency", "EUR")
+    if default not in CURRENCIES:
+        default = "EUR"
+    choice = st.segmented_control(
+        "Currency", list(CURRENCIES), default=default, key="currency",
+        format_func=lambda code: f"{CURRENCIES[code]} {code}", label_visibility="collapsed",
+    ) or "EUR"  # clicking the selected option again deselects it
+    st.query_params["currency"] = choice
+    return choice
 
 
 def backtest_caption(metrics: dict | None) -> str:
@@ -99,7 +125,16 @@ def backtest_caption(metrics: dict | None) -> str:
 
 
 def main():
-    st.title("Premier League Transfer Value Predictor")
+    title_col, currency_col = st.columns([5, 1], vertical_alignment="center")
+    with title_col:
+        st.title("Premier League Transfer Value Predictor")
+    with currency_col:
+        currency = currency_picker()
+    rates, rates_note = exchange_rates()
+    rate, symbol = rates[currency], CURRENCIES[currency]
+
+    def money(eur: float) -> str:
+        return format_money(eur, currency, rates)
 
     version = current_version()
     try:
@@ -127,7 +162,8 @@ def main():
         + backtest_caption(metrics)
     )
     source = "your local pipeline run" if version.startswith("local-") else f"data up to {version}"
-    st.caption(f"Model and squad: {source}. The app checks for a newer release every hour.")
+    st.caption(f"Model and squad: {source}. The app checks for a newer release every hour. "
+               + ("" if currency == "EUR" else rates_note))
 
     squad = squad.rename(columns={"market_value_in_eur": "transfermarkt_value_in_eur"})
     squad = squad[squad["transfermarkt_value_in_eur"] > 0]
@@ -175,25 +211,26 @@ def main():
 
     with col2:
         st.subheader("Model estimate vs. Transfermarkt value, current squad")
-        chart_df = squad.copy()
-        chart_df["model_value_in_eur"] = chart_df["model_value_in_eur"].clip(lower=1)
+        chart_df = squad[["name", "transfermarkt_value_in_eur", "model_value_in_eur"]].copy()
+        chart_df["transfermarkt_value"] = chart_df["transfermarkt_value_in_eur"] * rate
+        chart_df["model_value"] = chart_df["model_value_in_eur"].clip(lower=1) * rate
 
         scatter = (
             alt.Chart(chart_df)
             .mark_circle(size=60, opacity=0.6)
             .encode(
-                x=alt.X("transfermarkt_value_in_eur", scale=alt.Scale(type="log"),
-                        title="Transfermarkt value (EUR, log scale)"),
-                y=alt.Y("model_value_in_eur", scale=alt.Scale(type="log"),
-                        title="Model estimate (EUR, log scale)"),
+                x=alt.X("transfermarkt_value", scale=alt.Scale(type="log"),
+                        title=f"Transfermarkt value ({currency}, log scale)"),
+                y=alt.Y("model_value", scale=alt.Scale(type="log"),
+                        title=f"Model estimate ({currency}, log scale)"),
                 tooltip=[
                     alt.Tooltip("name", title="Player"),
-                    alt.Tooltip("transfermarkt_value_in_eur", title="Transfermarkt (EUR)", format=",.0f"),
-                    alt.Tooltip("model_value_in_eur", title="Model estimate (EUR)", format=",.0f"),
+                    alt.Tooltip("transfermarkt_value", title=f"Transfermarkt ({currency})", format=",.0f"),
+                    alt.Tooltip("model_value", title=f"Model estimate ({currency})", format=",.0f"),
                 ],
             )
         )
-        diag_df = pd.DataFrame({"x": [1e5, 3e8]})
+        diag_df = pd.DataFrame({"x": [1e5 * rate, 3e8 * rate]})
         diagonal = alt.Chart(diag_df).mark_line(color="gray", strokeDash=[4, 4]).encode(x="x", y="x")
         st.altair_chart(scatter + diagonal, width="stretch")
         st.caption(
@@ -207,10 +244,13 @@ def main():
         squad["has_history"],
         ["name", "transfermarkt_value_in_eur", "model_value_in_eur", "diff_pct"],
     ].sort_values("diff_pct", ascending=False)
+    ranked["transfermarkt_value"] = ranked.pop("transfermarkt_value_in_eur") * rate
+    ranked["model_value"] = ranked.pop("model_value_in_eur") * rate
+    ranked = ranked[["name", "transfermarkt_value", "model_value", "diff_pct"]]
     ranked_column_config = {
         "name": st.column_config.TextColumn("Player"),
-        "transfermarkt_value_in_eur": st.column_config.NumberColumn("Transfermarkt value", format="€ %,d"),
-        "model_value_in_eur": st.column_config.NumberColumn("Model estimate", format="€ %,d"),
+        "transfermarkt_value": st.column_config.NumberColumn("Transfermarkt value", format=f"{symbol} %,d"),
+        "model_value": st.column_config.NumberColumn("Model estimate", format=f"{symbol} %,d"),
         "diff_pct": st.column_config.NumberColumn("Difference", format="%+.1f%%"),
     }
     tab1, tab2 = st.tabs(["Model above Transfermarkt", "Model below Transfermarkt"])
