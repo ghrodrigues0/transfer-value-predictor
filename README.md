@@ -2,13 +2,13 @@
 
 **Live demo:** https://pl-transfer-value-predictor.streamlit.app/
 
-Estimates a Premier League player's next Transfermarkt valuation (at the
-opening of the next transfer window) from the last two years of club
-football, age, position and the player's market-value history, using
-gradient boosting, and compares it with the player's current Transfermarkt
-value. It is an estimate of Transfermarkt's number, not of a transfer fee:
-a gap means "the model expects Transfermarkt to move", not "this player is
-a bargain".
+Estimates a Premier League player's Transfermarkt valuation at the opening
+of a transfer window from the last two years of club football, age,
+position and the player's market-value history, using gradient boosting,
+and compares it with the player's current Transfermarkt value. It is an
+estimate of Transfermarkt's number, not of a transfer fee. A gap means
+"stats and history point elsewhere than Transfermarkt", not "this player is
+a bargain" and not "Transfermarkt will move" (see Limitations).
 
 ## Data source
 
@@ -181,6 +181,21 @@ target itself. `players.csv` columns such as `contract_expiration_date` and
 features: on past snapshots they would leak the future.
 
 ## Limitations
+
+- The gap between the model and Transfermarkt is not a forecast. Checked
+  over 8 windows (2022 to 2025): the correlation between the gap and
+  Transfermarkt's change at the next window was between -0.21 and +0.02,
+  and players the model put 20% above Transfermarkt went up at the next
+  update no more often than anyone else. One reason: the previous-value
+  features are at least 180 days old, so the model doesn't see
+  Transfermarkt's last six months of moves, and those tend to continue.
+- National-team goals (from the free
+  [international_results](https://github.com/martj42/international_results)
+  dataset, friendlies included) were tried as features and left out: over
+  8 backtest windows they changed the median error from 14.57% to 14.56%
+  and made MAE slightly worse. The dataset has goals but not appearances,
+  matching players by name is error-prone, and the previous value already
+  reflects international form.
 
 - The previous market value carries most of the signal. The model mostly
   learns how much to move away from it, so a player Transfermarkt has

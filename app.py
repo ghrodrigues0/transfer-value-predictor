@@ -24,6 +24,7 @@ RELEASE_CACHE = ROOT / ".release_cache"
 RELEASE_URL = "https://github.com/ghrodrigues0/transfer-value-predictor/releases/download/model-latest"
 RELEASE_CHECK_SECONDS = 3600
 LOW_MINUTES = 900
+RANK_MIN_VALUE_EUR = 5_000_000  # below this, small absolute gaps become huge percentages
 RATES_REFRESH_SECONDS = 12 * 3600
 
 st.set_page_config(page_title="PL Transfer Value Predictor", layout="wide")
@@ -234,14 +235,20 @@ def main():
         diagonal = alt.Chart(diag_df).mark_line(color="gray", strokeDash=[4, 4]).encode(x="x", y="x")
         st.altair_chart(scatter + diagonal, width="stretch")
         st.caption(
-            "On the dashed line the model agrees with Transfermarkt. Above it, the model expects "
-            "Transfermarkt to raise the player's value at the next update; below it, to lower it."
+            "On the dashed line the model agrees with Transfermarkt. Above it, the player's stats and "
+            "value history point to a higher value than Transfermarkt's; below it, to a lower one. "
+            "It is not a forecast: in the backtest, these gaps did not predict which way "
+            "Transfermarkt moved at its next update."
         )
 
     st.subheader("Where the model disagrees most with Transfermarkt")
-    st.caption("Only players with a value history: without one the estimate is too rough to rank.")
+    st.caption(
+        f"Players with a value history and a Transfermarkt value of at least "
+        f"{money(RANK_MIN_VALUE_EUR)}. Without a history the estimate is too rough to rank, and "
+        "below that value a gap of a few hundred thousand shows up as a huge percentage."
+    )
     ranked = squad.loc[
-        squad["has_history"],
+        squad["has_history"] & (squad["transfermarkt_value_in_eur"] >= RANK_MIN_VALUE_EUR),
         ["name", "transfermarkt_value_in_eur", "model_value_in_eur", "diff_pct"],
     ].sort_values("diff_pct", ascending=False)
     ranked["transfermarkt_value"] = ranked.pop("transfermarkt_value_in_eur") * rate
