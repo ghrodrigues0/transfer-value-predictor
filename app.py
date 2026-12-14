@@ -5,25 +5,39 @@ from pathlib import Path
 import altair as alt
 import joblib
 import pandas as pd
+import requests
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from features import predict_values  # noqa: E402
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
-MODELS_DIR = Path(__file__).resolve().parent / "models"
+SQUAD_PATH = Path(__file__).resolve().parent / "data" / "processed" / "current_squad.csv"
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "value_model.joblib"
+
+# Published monthly by .github/workflows/monthly-model.yml
+RELEASE_URL = "https://github.com/ghrodrigues0/transfer-value-predictor/releases/download/model-latest"
 
 st.set_page_config(page_title="PL Transfer Value Predictor", layout="wide")
 
 
+def fetch_if_missing(path: Path) -> Path:
+    """Local files win (your own pipeline run); otherwise download from the release."""
+    if not path.exists():
+        response = requests.get(f"{RELEASE_URL}/{path.name}", timeout=60)
+        response.raise_for_status()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(response.content)
+    return path
+
+
 @st.cache_data
 def load_data():
-    return pd.read_csv(DATA_DIR / "processed" / "current_squad.csv")
+    return pd.read_csv(fetch_if_missing(SQUAD_PATH))
 
 
 @st.cache_resource
 def load_model():
-    return joblib.load(MODELS_DIR / "value_model.joblib")
+    return joblib.load(fetch_if_missing(MODEL_PATH))
 
 
 def main():
@@ -40,15 +54,20 @@ def main():
     try:
         squad = load_data()
         model = load_model()
-    except FileNotFoundError:
+    except (FileNotFoundError, requests.RequestException):
         st.error(
-            "No data/model found yet. Run these first, in order:\n\n"
+            "No data/model found locally or in the GitHub release. Run these first, in order:\n\n"
             "```\npython src/download_data.py\n"
             "python src/build_dataset.py\n"
             "python src/build_current_squad.py\n"
             "python src/train_model.py\n```"
         )
         st.stop()
+
+    st.caption(
+        f"Data snapshot: {str(squad['snapshot_date'].iloc[0])[:10]}. The source "
+        "(transfermarkt-datasets) has not been updated since July 2026."
+    )
 
     squad = squad.rename(columns={"market_value_in_eur": "actual_value_in_eur"})
     squad = squad[squad["actual_value_in_eur"] > 0]

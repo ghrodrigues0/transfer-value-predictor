@@ -1,0 +1,50 @@
+name: monthly model
+
+on:
+  schedule:
+    - cron: "0 6 2 * *"  # 06:00 UTC on the 2nd of every month
+  workflow_dispatch:      # "Run workflow" button in the Actions tab
+
+permissions:
+  contents: write  # needed to publish the release, not to push commits
+
+jobs:
+  train-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest tests
+
+      - name: Run the pipeline
+        run: |
+          python src/download_data.py
+          python src/build_dataset.py
+          python src/build_current_squad.py
+          python src/train_model.py | tee train_report.txt
+
+      - name: Publish to the model-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Built on $(date -u +%Y-%m-%d) by the monthly workflow."
+            echo
+            echo '```'
+            cat train_report.txt
+            echo '```'
+          } > notes.md
+          if gh release view model-latest > /dev/null 2>&1; then
+            gh release edit model-latest --notes-file notes.md
+          else
+            gh release create model-latest --title "Latest model" --notes-file notes.md
+          fi
+          gh release upload model-latest \
+            models/value_model.joblib \
+            data/processed/current_squad.csv \
+            data/history/international_caps.csv \
+            --clobber

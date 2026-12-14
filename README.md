@@ -109,10 +109,10 @@ Activate it:
 source .venv/bin/activate   # macOS / Linux
 ```
 
-Then install dependencies:
+Then install dependencies (`requirements-dev.txt` adds pytest):
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 ## Running it
@@ -128,7 +128,6 @@ python src/predict.py "Erling Haaland"
 Tests:
 
 ```bash
-pip install pytest
 python -m pytest tests
 ```
 
@@ -180,6 +179,29 @@ features: on past snapshots they would leak the future.
 - Contract length would matter most in January (a player with six months
   left can sign a pre-contract elsewhere), but there's no contract history
   in the data, so the model can't learn it without leaking the future.
+
+## Deployment and monthly updates
+
+- `.github/workflows/tests.yml` runs the tests on every push.
+- `.github/workflows/monthly-model.yml` runs on the 2nd of every month (or
+  from the "Run workflow" button in the Actions tab): it downloads the data,
+  rebuilds the datasets, trains the model and uploads `value_model.joblib`,
+  `current_squad.csv` and `international_caps.csv` to the `model-latest`
+  GitHub release. It never pushes commits; the release notes hold that
+  month's `train_model.py` report.
+- `app.py` uses the local files if they exist (after running the pipeline
+  yourself) and otherwise downloads them from that release, so the hosted
+  app needs no data in the repo.
+
+Hosting: [Streamlit Community Cloud](https://share.streamlit.io), pointing
+at `app.py` on `master` with Python 3.13. Each push redeploys the app; it
+sleeps after 12 hours without visitors and wakes up on the next visit.
+
+The caps history uploaded to the release is the one the workflow updated
+that month: download it and commit it to keep `data/history/` current.
+
+Note: transfermarkt-datasets stopped updating in July 2026, so until it
+resumes each monthly run republishes the same data.
 
 ## National-team history
 
