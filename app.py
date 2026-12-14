@@ -4,21 +4,22 @@ Streamlit dashboard for the Premier League transfer value predictor.
 Run with:
     streamlit run app.py
 
-Needs data/processed/current_squad.csv and models/linear_regression.joblib
+Needs data/processed/current_squad.csv and models/value_model.joblib
 already built (see README).
 """
+import sys
 from pathlib import Path
 
 import altair as alt
 import joblib
-import numpy as np
 import pandas as pd
 import streamlit as st
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+from features import predict_values  # noqa: E402
+
 DATA_DIR = Path(__file__).resolve().parent / "data"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
-
-FEATURE_COLUMNS = ["goals", "assists", "minutes_played", "matches_played", "age_at_season_end", "position"]
 
 st.set_page_config(page_title="PL Transfer Value Predictor", layout="wide")
 
@@ -30,19 +31,17 @@ def load_data():
 
 @st.cache_resource
 def load_model():
-    return joblib.load(MODELS_DIR / "linear_regression.joblib")
-
-
-def predict_values(model, df: pd.DataFrame) -> pd.Series:
-    return pd.Series(np.expm1(model.predict(df[FEATURE_COLUMNS])), index=df.index)
+    return joblib.load(MODELS_DIR / "value_model.joblib")
 
 
 def main():
     st.title("Premier League Transfer Value Predictor")
     st.caption(
-        "Linear regression on goals, assists, minutes played, age and position, trained on "
-        "historical Premier League player-seasons. For players who just arrived from another "
-        "league, stats come from wherever they played most recently."
+        "Gradient boosting trained on historical Premier League snapshots (1 July each year). "
+        "Features: the last 12 months of club football (per-90 rates, share of club minutes "
+        "played, days since last match), the 12 months before that, age, position and the "
+        "player's previous market value. An injured player keeps his history instead of "
+        "being judged on a few minutes."
     )
 
     try:
@@ -82,14 +81,17 @@ def main():
             delta_color="inverse",
         )
         st.write(
-            f"**{int(row['goals'])}** goals, **{int(row['assists'])}** assists, "
-            f"**{int(row['minutes_played'])}** minutes, age **{row['age_at_season_end']:.1f}**, "
-            f"position **{row['position']}** (stats season: {int(row['season'])})"
+            f"Last 12 months: **{int(row['goals_12m'])}** goals, **{int(row['assists_12m'])}** assists, "
+            f"**{int(row['minutes_12m'])}** minutes (**{row['availability_12m']:.0%}** of club minutes), "
+            f"age **{row['age']:.1f}**, position **{row['position']}** "
+            f"(snapshot {str(row['snapshot_date'])[:10]})"
         )
-        if row["stats_source"] == "other_competitions":
+        if pd.notna(row["prev_value"]):
+            st.caption(f"Previous market value: €{row['prev_value']:,.0f}")
+        if row["minutes_12m"] < 900:
             st.caption(
-                "Few or no Premier League appearances yet, so these stats are from his most "
-                "recent season elsewhere (previous league, cups, Europe or national team)."
+                "Under 900 minutes in the last 12 months (injury or little game time). "
+                "The prediction leans on his previous value and the season before."
             )
 
     with col2:

@@ -1,8 +1,9 @@
 # Premier League Transfer Value Predictor
 
-Predicts a Premier League player's market value from on-pitch stats (goals,
-assists, minutes played, age, position) using linear regression, and
-compares the prediction against the player's actual market value.
+Predicts a Premier League player's Transfermarkt market value from the last
+two years of club football, age, position and the player's market-value
+history, using gradient boosting, and compares the prediction against the
+player's actual market value.
 
 ## Data source
 
@@ -15,23 +16,60 @@ tier excludes player stats and squads, and no tier includes market values.
 
 ```
 src/download_data.py       download raw CSVs into data/raw/
-src/build_dataset.py       build the training set (one row per player/PL season)
+src/features.py            feature engineering shared by training and lookup
+src/build_dataset.py       build the training set (one row per PL player per snapshot)
 src/build_current_squad.py build the lookup set (one row per current PL player)
-src/train_model.py         train and evaluate the linear regression model
+src/train_model.py         train the model and compare it with two baselines
 src/predict.py             CLI: look up a player, predicted vs. actual value
 app.py                     Streamlit dashboard with the same lookup
+tests/                     pytest tests for the feature code
 ```
 
-Two datasets, built separately:
+Two datasets, both built with `src/features.py` so a player is described
+the same way at training and at lookup time:
 
-- `data/processed/pl_player_seasons.csv` (training set): every player who's
-  appeared in the Premier League historically, one row per season, using
-  PL-only stats.
-- `data/processed/current_squad.csv` (lookup set): only players currently
-  on a Premier League club's books. Players with PL history use their most
-  recent PL-only season, matching what the model was trained on. Players
-  with little or no PL history (recent arrivals) fall back to their most
-  recent season in any competition, since there's no PL data to use yet.
+- `data/processed/pl_player_snapshots.csv` (training set): one row per
+  player per snapshot (1 July of each year), for players whose club was in
+  the Premier League at that date. Target: their Transfermarkt value at
+  that date.
+- `data/processed/current_squad.csv` (lookup set): players currently on a
+  Premier League club's books, at the latest snapshot. That snapshot is
+  never used for training, so lookups are out-of-sample.
+
+## Features
+
+All computed as of the snapshot date, from club competitions only:
+
+- last 12 months: minutes, matches, goals and assists per 90, share of the
+  club's minutes played (`availability_12m`)
+- the 12 months before that: minutes, goals and assists per 90
+- days since the last club match
+- previous market value, highest value so far and its change over a year,
+  all from valuations at least 180 days before the snapshot
+- age, position, sub-position
+
+Per-90 rates are left empty (NaN) below 270 minutes instead of being zero:
+a player who didn't play is unknown, not bad. That, plus the previous
+value and the year before, is what stops an injured player (Isak in
+2025/26: 702 Premier League minutes) from being valued like a fringe
+player.
+
+## Model
+
+Gradient boosting (`HistGradientBoostingRegressor`), two parts:
+
+- a change model that predicts how far the value moves from the previous
+  one (used whenever there is a previous value, i.e. almost always);
+- a level model for players with no valuation history.
+
+A tree model on the value itself can't predict above the values it saw in
+whole groups of players, which pulled Haaland down to ~127M; predicting the
+change relative to his own previous value doesn't have that ceiling.
+
+`train_model.py` validates by time (trains on older snapshots, tests on
+the two most recent) and prints two baselines next to it: "naive" (the
+previous value unchanged) and a Ridge regression on the same features. If
+the model doesn't beat "naive", it isn't adding anything.
 
 ## Setup
 
@@ -62,6 +100,13 @@ python src/train_model.py
 python src/predict.py "Erling Haaland"
 ```
 
+Tests:
+
+```bash
+pip install pytest
+python -m pytest tests
+```
+
 Or, for the browser dashboard once the steps above have run once:
 
 ```bash
@@ -90,21 +135,24 @@ drop the resulting CSVs into `data/raw/`:
 
 ## Target leakage
 
-The target for each player-season is the market value at that season's end,
-not the current value. Using current value for every past season would leak
-future information into old rows (a rookie season from years ago would be
-labelled with today's value). `build_dataset.py` looks up the closest known
-valuation via `pandas.merge_asof`.
+The target for each snapshot is the market value at that date, not the
+current value. Using the current value for every past snapshot would leak
+future information into old rows. The previous-value features only use
+valuations at least 180 days before the snapshot, so they never contain the
+target itself. `players.csv` columns such as `contract_expiration_date` and
+`international_caps` only hold today's value, so they are not used as
+features: on past snapshots they would leak the future.
 
 ## Limitations
 
-Five features (goals, assists, minutes, age, position) is a simple
-baseline. Real transfer value also depends on club prestige, contract
-length, nationality, transfer hype, injury history, none of which are in
-this dataset. Expect a modest R^2. Possible next steps: more features
-(club, nationality, contract time remaining, international caps), a
-non-linear model (RandomForestRegressor, GradientBoostingRegressor), or
-regularization (Ridge, Lasso) once there are more features.
+- The previous market value carries most of the signal. The model mostly
+  learns how much to move away from it, so a player Transfermarkt has
+  mispriced for a long time will stay mispriced here too.
+- Stats from every club competition count the same: a goal in the
+  Eredivisie weighs as much as one in the Premier League.
+- No contract length (there's no contract history in the data), no club
+  prestige, no national-team matches yet.
+- Only summer snapshots (1 July) for now.
 
 ## License
 

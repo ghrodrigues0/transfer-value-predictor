@@ -6,14 +6,16 @@ value.
 Usage:
     python src/predict.py "Bukayo Saka"
 
-Uses data/processed/current_squad.csv (built by src/build_current_squad.py).
+Uses data/processed/current_squad.csv (built by src/build_current_squad.py)
+and models/value_model.joblib (built by src/train_model.py).
 """
 import sys
 from pathlib import Path
 
 import joblib
-import numpy as np
 import pandas as pd
+
+from features import predict_values
 
 PROCESSED_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
@@ -37,26 +39,21 @@ def main():
     query = " ".join(sys.argv[1:])
 
     row = find_player(query)
-    pipeline = joblib.load(MODELS_DIR / "linear_regression.joblib")
+    bundle = joblib.load(MODELS_DIR / "value_model.joblib")
+    player = row.to_frame().T.infer_objects()
 
-    features = pd.DataFrame([{
-        "goals": row["goals"],
-        "assists": row["assists"],
-        "minutes_played": row["minutes_played"],
-        "matches_played": row["matches_played"],
-        "age_at_season_end": row["age_at_season_end"],
-        "position": row["position"],
-    }])
-
-    predicted_value = float(np.expm1(pipeline.predict(features)[0]))
+    predicted_value = float(predict_values(bundle, player).iloc[0])
     actual_value = row["market_value_in_eur"]
     diff_pct = (predicted_value - actual_value) / actual_value * 100
     verdict = "model thinks UNDERVALUED" if diff_pct > 0 else "model thinks OVERVALUED"
 
-    print(f"Player: {row['name']} (stats season used: {int(row['season'])})")
-    print(f"Stats used: {int(row['goals'])}G {int(row['assists'])}A, "
-          f"{int(row['minutes_played'])} min, age {row['age_at_season_end']:.1f}, "
-          f"position {row['position']}")
+    print(f"Player: {row['name']} (snapshot {row['snapshot_date']})")
+    print(f"Last 12 months: {int(row['goals_12m'])}G {int(row['assists_12m'])}A, "
+          f"{int(row['minutes_12m'])} min ({row['availability_12m']:.0%} of club minutes), "
+          f"last club match {int(row['days_since_last_match'])} days before the snapshot")
+    if pd.notna(row["prev_value"]):
+        print(f"Previous market value: {row['prev_value']:,.0f} EUR")
+    print(f"Age {row['age']:.1f}, position {row['position']}")
     print(f"Model-predicted value: {predicted_value:,.0f} EUR")
     print(f"Actual current value:  {actual_value:,.0f} EUR")
     print(f"Difference: {diff_pct:+.1f}% ({verdict})")

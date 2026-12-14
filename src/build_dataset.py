@@ -1,102 +1,80 @@
 """
-Build the training set: one row per (player, Premier League season), with
-goals/assists/minutes/age/position as features and the player's market
-value at that season's end as the target.
+Build the training set: one row per (Premier League player, snapshot date).
 
-Target is the value at season end rather than the current value. Using
-current value for every past season would leak future information into old
-rows (e.g. pairing a player's 2019 stats with his 2026 value).
+Each snapshot is 1 July, the start of the summer transfer window. The target
+is the player's Transfermarkt value at that date (his latest valuation in
+the TARGET_WINDOW_DAYS before it, which in practice is the end-of-season
+update in late May / June). Features come from src/features.py and only use
+information available on the snapshot date; the previous market value is
+taken at least VALUE_LAG_DAYS earlier, so it never contains the target.
+
+A player is in a snapshot if, at that valuation, his club was in the
+Premier League.
 """
 from pathlib import Path
 
 import pandas as pd
 
-RAW_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
+from features import PREMIER_LEAGUE_ID, build_features, load_raw
+
 PROCESSED_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
 
-PREMIER_LEAGUE_ID = "GB1"
+FIRST_SNAPSHOT_YEAR = 2013   # appearances start in 2012, so the "previous 12 months" window needs one year
+TARGET_WINDOW_DAYS = 90
 
 
-def season_end_date(season) -> pd.Timestamp:
-    """Seasons are labelled by their starting year: "2023" is 2023/24, ending around May 2024."""
-    return pd.Timestamp(year=int(season) + 1, month=6, day=1)
+def snapshot_date(year: int) -> pd.Timestamp:
+    """1 July: start of the summer transfer window."""
+    return pd.Timestamp(year=year, month=7, day=1)
 
 
-def load_raw():
-    players = pd.read_csv(RAW_DIR / "players.csv")
-    appearances = pd.read_csv(RAW_DIR / "appearances.csv")
-    valuations = pd.read_csv(RAW_DIR / "player_valuations.csv", parse_dates=["date"])
-    games = pd.read_csv(RAW_DIR / "games.csv", usecols=["game_id", "season"])
-    return players, appearances, valuations, games
+def current_snapshot(valuations: pd.DataFrame) -> pd.Timestamp:
+    """The snapshot that represents "now": the first 1 July on or after the
+    newest valuation in the data. It is reserved for build_current_squad.py
+    and never used for training, so lookups are out-of-sample."""
+    newest = valuations["date"].max()
+    snap = snapshot_date(newest.year)
+    return snap if snap >= newest else snapshot_date(newest.year + 1)
 
 
-def build_season_stats(appearances: pd.DataFrame, games: pd.DataFrame) -> pd.DataFrame:
-    pl_appearances = appearances[appearances["competition_id"] == PREMIER_LEAGUE_ID].copy()
-    pl_appearances = pl_appearances.merge(games, on="game_id", how="left")
-    pl_appearances = pl_appearances.dropna(subset=["season"])
-
-    return (
-        pl_appearances
-        .groupby(["player_id", "season"], as_index=False)
-        .agg(
-            goals=("goals", "sum"),
-            assists=("assists", "sum"),
-            minutes_played=("minutes_played", "sum"),
-            matches_played=("appearance_id", "count"),
-            yellow_cards=("yellow_cards", "sum"),
-            red_cards=("red_cards", "sum"),
-        )
-    )
-
-
-def attach_target_value(season_stats: pd.DataFrame, valuations: pd.DataFrame) -> pd.DataFrame:
-    df = season_stats.copy()
-    df["cutoff_date"] = df["season"].apply(season_end_date)
-    df = df.sort_values("cutoff_date")
-
-    val = valuations[["player_id", "date", "market_value_in_eur"]].sort_values("date")
-
-    merged = pd.merge_asof(
-        df, val,
-        left_on="cutoff_date", right_on="date",
-        by="player_id", direction="backward",
-    )
-    merged = merged.dropna(subset=["market_value_in_eur"])
-    return merged.rename(columns={"date": "valuation_date"})
-
-
-def attach_player_features(df: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
-    players = players.copy()
-    players["date_of_birth"] = pd.to_datetime(players["date_of_birth"])
-
-    df = df.merge(
-        players[["player_id", "name", "date_of_birth", "position", "sub_position"]],
-        on="player_id", how="left",
-    )
-    df["age_at_season_end"] = (df["cutoff_date"] - df["date_of_birth"]).dt.days / 365.25
-    return df
+def snapshot_targets(valuations: pd.DataFrame, snapshot: pd.Timestamp) -> pd.DataFrame:
+    """Latest valuation in (snapshot - TARGET_WINDOW_DAYS, snapshot] for each
+    player whose club at that valuation was in the Premier League."""
+    window = valuations[
+        (valuations["date"] > snapshot - pd.Timedelta(days=TARGET_WINDOW_DAYS))
+        & (valuations["date"] <= snapshot)
+    ]
+    latest = window.sort_values("date").groupby("player_id").tail(1)
+    latest = latest[latest["player_club_domestic_competition_id"] == PREMIER_LEAGUE_ID]
+    return pd.DataFrame({
+        "player_id": latest["player_id"].to_numpy(),
+        "snapshot_date": snapshot,
+        "valuation_date": latest["date"].to_numpy(),
+        "market_value_in_eur": latest["market_value_in_eur"].to_numpy(),
+    })
 
 
 def main():
-    players, appearances, valuations, games = load_raw()
+    players, appearances, club_games, valuations = load_raw()
 
-    season_stats = build_season_stats(appearances, games)
-    print(f"Premier League player-seasons: {len(season_stats)}")
+    current = current_snapshot(valuations)
+    snapshots = [snapshot_date(y) for y in range(FIRST_SNAPSHOT_YEAR, current.year)]
+    print(f"Training snapshots: {snapshots[0].date()} .. {snapshots[-1].date()} "
+          f"({current.date()} is reserved for the current squad)")
 
-    with_target = attach_target_value(season_stats, valuations)
-    print(f"With a known value at season end: {len(with_target)}")
+    targets = pd.concat([snapshot_targets(valuations, s) for s in snapshots], ignore_index=True)
+    print(f"Premier League player-snapshots with a target value: {len(targets)}")
 
-    final = attach_player_features(with_target, players)
-    final = final.dropna(subset=["age_at_season_end", "position", "market_value_in_eur"])
+    final = build_features(targets, players, appearances, club_games, valuations)
+    final = final.dropna(subset=["age", "position", "market_value_in_eur"])
     final = final[final["market_value_in_eur"] > 0]
-    print(f"With complete features: {len(final)}")
+    print(f"With complete bio/target: {len(final)}")
+    print(final.groupby(final["snapshot_date"].dt.year).size().to_string())
 
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = PROCESSED_DIR / "pl_player_seasons.csv"
+    out_path = PROCESSED_DIR / "pl_player_snapshots.csv"
     final.to_csv(out_path, index=False)
     print(f"Saved {out_path}")
-    print(final[["name", "season", "goals", "assists", "minutes_played",
-                  "age_at_season_end", "position", "market_value_in_eur"]].head(10))
 
 
 if __name__ == "__main__":
