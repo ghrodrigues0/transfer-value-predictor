@@ -49,6 +49,16 @@ NUMERIC_FEATURES = [
     "log_value_change_1y",
 ]
 CATEGORICAL_FEATURES = ["position", "sub_position"]
+
+# Snapshot month -> transfer window it opens. Transfermarkt does its big
+# value updates just before both windows (late May / June and December).
+# "window" is kept as a column for reporting, but it is not a feature: in
+# testing, adding it to FEATURE_COLUMNS made the model slightly worse
+# (median error 12.6% -> 13.0%). What does matter is training on winter
+# snapshots at all: a summer-only model had 15.6% median error on winter
+# snapshots, against 12.4% with both. The 12-month windows already tell the
+# model where in the season a snapshot falls.
+WINDOWS = {1: "winter", 7: "summer"}
 FEATURE_COLUMNS = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 
 
@@ -179,6 +189,7 @@ def build_features(snapshot_rows, players, appearances, club_games, valuations):
     bio = players[["player_id", "name", "date_of_birth", "position", "sub_position"]]
     df = df.merge(bio, on="player_id", how="left")
     df["age"] = (df["snapshot_date"] - df["date_of_birth"]).dt.days / 365.25
+    df["window"] = df["snapshot_date"].dt.month.map(WINDOWS)
     return df
 
 

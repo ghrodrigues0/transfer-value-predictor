@@ -47,7 +47,7 @@ def main():
     diff_pct = (predicted_value - actual_value) / actual_value * 100
     verdict = "model thinks UNDERVALUED" if diff_pct > 0 else "model thinks OVERVALUED"
 
-    print(f"Player: {row['name']} (snapshot {row['snapshot_date']})")
+    print(f"Player: {row['name']} (snapshot {row['snapshot_date']}, {row['window']} window)")
     print(f"Last 12 months: {int(row['goals_12m'])}G {int(row['assists_12m'])}A, "
           f"{int(row['minutes_12m'])} min ({row['availability_12m']:.0%} of club minutes), "
           f"last club match {int(row['days_since_last_match'])} days before the snapshot")

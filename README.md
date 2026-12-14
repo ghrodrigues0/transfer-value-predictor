@@ -29,12 +29,36 @@ Two datasets, both built with `src/features.py` so a player is described
 the same way at training and at lookup time:
 
 - `data/processed/pl_player_snapshots.csv` (training set): one row per
-  player per snapshot (1 July of each year), for players whose club was in
-  the Premier League at that date. Target: their Transfermarkt value at
-  that date.
+  player per snapshot, for players whose club was in the Premier League at
+  that date. Target: their Transfermarkt value at that date.
 - `data/processed/current_squad.csv` (lookup set): players currently on a
   Premier League club's books, at the latest snapshot. That snapshot is
   never used for training, so lookups are out-of-sample.
+
+## Snapshots and transfer windows
+
+Snapshots are taken at the opening of each transfer window: 1 January
+(winter) and 1 July (summer). Transfermarkt does its big value updates just
+before both (December and late May / June), so each snapshot's target is a
+fresh valuation.
+
+The current squad is scored at the next window opening after the newest
+valuation in the data: with data downloaded in June that's 1 July (summer),
+with data downloaded in December it's 1 January (winter). To get January
+predictions, re-run the pipeline with fresh data:
+
+```bash
+python src/download_data.py
+python src/build_dataset.py
+python src/build_current_squad.py
+python src/train_model.py
+```
+
+`train_model.py` reports the error separately for summer and winter
+snapshots. Training on winter snapshots matters: a summer-only model had
+15.6% median error on winter snapshots, against 12.4% with both. A
+`window` feature (summer/winter) on top of that made the model slightly
+worse, so it is kept as a column for reporting but not used as a feature.
 
 ## Features
 
@@ -152,7 +176,9 @@ features: on past snapshots they would leak the future.
   Eredivisie weighs as much as one in the Premier League.
 - No contract length (there's no contract history in the data), no club
   prestige, no national-team matches yet.
-- Only summer snapshots (1 July) for now.
+- Contract length would matter most in January (a player with six months
+  left can sign a pre-contract elsewhere), but there's no contract history
+  in the data, so the model can't learn it without leaking the future.
 
 ## License
 

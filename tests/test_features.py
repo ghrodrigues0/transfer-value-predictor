@@ -59,6 +59,10 @@ def test_injured_player_rates_are_unknown_not_zero():
     assert 365 < df.loc["Injured", "days_since_last_match"] <= MAX_DAYS_SINCE_MATCH
 
 
+def test_window_comes_from_snapshot_month():
+    assert (run()["window"] == "summer").all()
+
+
 def test_previous_value_never_uses_recent_valuations():
     # The 999M valuation is 16 days before the snapshot: it is (close to) the
     # target, so it must not leak into the previous-value features.

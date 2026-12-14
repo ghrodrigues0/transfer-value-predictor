@@ -26,7 +26,8 @@ Baselines, so the numbers mean something:
   indicators), to see how much is the features vs. the model family.
 
 Validation is by time, not a random split: train on older snapshots, test
-on the most recent TEST_YEARS. A random split lets the model see a player's
+on the most recent TEST_SNAPSHOTS (two years: two winter, two summer), and
+report the error for each window separately. A random split lets the model see a player's
 2024 row while being tested on his 2023 row, which flatters the score.
 The saved model is then refit on every training snapshot.
 """
@@ -49,7 +50,7 @@ PROCESSED_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 
 TARGET = "market_value_in_eur"
-TEST_YEARS = 2
+TEST_SNAPSHOTS = 4  # two years of winter + summer snapshots
 LOW_MINUTES = 900  # "barely played in the last 12 months" group, the Isak case
 
 
@@ -109,37 +110,45 @@ def fit_bundle(df: pd.DataFrame) -> dict:
     }
 
 
-def report(name: str, y_true_log: np.ndarray, y_pred_log: np.ndarray, low_mask: np.ndarray) -> None:
+def report(name: str, y_true_log, y_pred_log, low_mask, windows) -> None:
+    y_true_log, y_pred_log = np.asarray(y_true_log), np.asarray(y_pred_log)
+    low_mask, windows = np.asarray(low_mask), np.asarray(windows)
     true_eur, pred_eur = np.expm1(y_true_log), np.expm1(y_pred_log)
     ape = np.abs(pred_eur - true_eur) / true_eur * 100
+    per_window = "   ".join(
+        f"{w}: {np.median(ape[windows == w]):5.1f}%" for w in ("summer", "winter")
+    )
     print(f"{name:<7} R^2(log) {r2_score(y_true_log, y_pred_log):6.3f}   "
           f"MAE {mean_absolute_error(true_eur, pred_eur):>12,.0f} EUR   "
           f"median error {np.median(ape):5.1f}%   "
-          f"median error, <{LOW_MINUTES} min: {np.median(ape[low_mask]):5.1f}%")
+          f"<{LOW_MINUTES} min: {np.median(ape[low_mask]):5.1f}%   {per_window}")
 
 
 def main():
     df = load_dataset()
 
-    years = df["snapshot_date"].dt.year
-    test_start = years.max() - TEST_YEARS + 1
-    train_df, test_df = df[years < test_start], df[years >= test_start]
+    snapshots = sorted(df["snapshot_date"].unique())
+    test_start = snapshots[-TEST_SNAPSHOTS]
+    train_df, test_df = df[df["snapshot_date"] < test_start], df[df["snapshot_date"] >= test_start]
     y_train, y_test = np.log1p(train_df[TARGET]), np.log1p(test_df[TARGET])
     low = (test_df["minutes_12m"] < LOW_MINUTES).to_numpy()
+    windows = test_df["window"].to_numpy()
 
-    print(f"Train: snapshots {years.min()}-{test_start - 1}, {len(train_df)} rows")
-    print(f"Test:  snapshots {test_start}-{years.max()}, {len(test_df)} rows "
+    print(f"Train: snapshots {snapshots[0]:%Y-%m-%d} .. {train_df['snapshot_date'].max():%Y-%m-%d}, "
+          f"{len(train_df)} rows")
+    print(f"Test:  snapshots {test_start:%Y-%m-%d} .. {snapshots[-1]:%Y-%m-%d}, {len(test_df)} rows "
           f"({low.sum()} with <{LOW_MINUTES} min in the last 12 months)")
     print(f"Median value in test set: {np.median(test_df[TARGET]):,.0f} EUR\n")
+    print("Median % error overall, for players with few minutes, and per window:")
 
     has_prev = test_df["log_prev_value"].notna().to_numpy()
-    report("naive*", y_test[has_prev], test_df["log_prev_value"][has_prev], low[has_prev])
+    report("naive*", y_test[has_prev], test_df["log_prev_value"][has_prev], low[has_prev], windows[has_prev])
 
     ridge = build_ridge().fit(train_df[FEATURE_COLUMNS], y_train)
-    report("ridge", y_test, ridge.predict(test_df[FEATURE_COLUMNS]), low)
+    report("ridge", y_test, ridge.predict(test_df[FEATURE_COLUMNS]), low, windows)
 
     bundle = fit_bundle(train_df)
-    report("gbm", y_test, np.log1p(predict_values(bundle, test_df)), low)
+    report("gbm", y_test, np.log1p(predict_values(bundle, test_df)), low, windows)
     print(f"\n* naive is only scored on the {has_prev.sum()} test rows that have a previous value.")
 
     final = fit_bundle(df)

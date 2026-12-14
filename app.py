@@ -37,7 +37,8 @@ def load_model():
 def main():
     st.title("Premier League Transfer Value Predictor")
     st.caption(
-        "Gradient boosting trained on historical Premier League snapshots (1 July each year). "
+        "Gradient boosting trained on historical Premier League snapshots (1 January and "
+        "1 July, the opening of each transfer window). "
         "Features: the last 12 months of club football (per-90 rates, share of club minutes "
         "played, days since last match), the 12 months before that, age, position and the "
         "player's previous market value. An injured player keeps his history instead of "
@@ -84,7 +85,7 @@ def main():
             f"Last 12 months: **{int(row['goals_12m'])}** goals, **{int(row['assists_12m'])}** assists, "
             f"**{int(row['minutes_12m'])}** minutes (**{row['availability_12m']:.0%}** of club minutes), "
             f"age **{row['age']:.1f}**, position **{row['position']}** "
-            f"(snapshot {str(row['snapshot_date'])[:10]})"
+            f"(snapshot {str(row['snapshot_date'])[:10]}, {row['window']} window)"
         )
         if pd.notna(row["prev_value"]):
             st.caption(f"Previous market value: €{row['prev_value']:,.0f}")
