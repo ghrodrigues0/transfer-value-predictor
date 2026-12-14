@@ -7,10 +7,25 @@ HISTORY_PATH = Path(__file__).resolve().parent.parent / "data" / "history" / "in
 COLUMNS = ["player_id", "recorded_on", "international_caps", "international_goals"]
 
 
+def empty_history() -> pd.DataFrame:
+    return pd.DataFrame(columns=COLUMNS).astype({"recorded_on": "datetime64[ns]"})
+
+
 def load_history(path: Path = HISTORY_PATH) -> pd.DataFrame:
     if not path.exists():
-        return pd.DataFrame(columns=COLUMNS).astype({"recorded_on": "datetime64[ns]"})
+        return empty_history()
     return pd.read_csv(path, parse_dates=["recorded_on"])
+
+
+def merge_histories(*histories: pd.DataFrame) -> pd.DataFrame:
+    """One history from several copies (the repo's and the last release's), without duplicates."""
+    frames = [h for h in histories if not h.empty]
+    if not frames:
+        return empty_history()
+    merged = pd.concat(frames, ignore_index=True)
+    merged["recorded_on"] = pd.to_datetime(merged["recorded_on"])
+    merged = merged.drop_duplicates(subset=["player_id", "recorded_on"], keep="last")
+    return merged.sort_values(["recorded_on", "player_id"]).reset_index(drop=True)[COLUMNS]
 
 
 def new_records(history: pd.DataFrame, players: pd.DataFrame, recorded_on: pd.Timestamp) -> pd.DataFrame:
@@ -35,14 +50,19 @@ def new_records(history: pd.DataFrame, players: pd.DataFrame, recorded_on: pd.Ti
     return out[COLUMNS]
 
 
-def archive(players: pd.DataFrame, recorded_on: pd.Timestamp, path: Path = HISTORY_PATH) -> int:
-    """Append the changes to the history file and return how many rows were added."""
+def archive(players: pd.DataFrame, recorded_on: pd.Timestamp, path: Path = HISTORY_PATH,
+            previous: Path | None = None) -> int:
+    """Append the changes to the history file and return how many rows were added.
+
+    previous: another copy of the history (the last release's) to merge in first, so that
+    records made by earlier runs are kept even though they were never committed.
+    """
     history = load_history(path)
+    if previous is not None:
+        history = merge_histories(history, load_history(previous))
     rows = new_records(history, players, recorded_on)
-    if rows.empty:
-        return 0
     path.parent.mkdir(parents=True, exist_ok=True)
-    pd.concat([history, rows], ignore_index=True).to_csv(path, index=False, date_format="%Y-%m-%d")
+    merge_histories(history, rows).to_csv(path, index=False, date_format="%Y-%m-%d")
     return len(rows)
 
 

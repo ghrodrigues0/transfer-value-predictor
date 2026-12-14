@@ -1,4 +1,8 @@
-"""Download the raw Transfermarkt tables and archive international caps."""
+"""Download the raw Transfermarkt tables and archive international caps.
+
+Usage: python src/download_data.py [--previous-history PATH]
+"""
+import argparse
 import gzip
 import shutil
 from pathlib import Path
@@ -12,6 +16,7 @@ BASE_URL = "https://pub-e682421888d945d684bcae8890b0ec20.r2.dev/data"
 TABLES = ["players", "appearances", "player_valuations", "games", "competitions"]
 
 RAW_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
+SOURCE_DATE_PATH = RAW_DIR / "source_date.txt"
 
 
 def download_table(table: str) -> Path:
@@ -36,16 +41,24 @@ def download_table(table: str) -> Path:
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--previous-history", type=Path,
+                        help="another copy of the caps history (e.g. the last release's) to merge in")
+    args = parser.parse_args()
+
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     for table in TABLES:
         download_table(table)
 
-    # players.csv only has the latest caps: save them before the next download.
     # Dated by the newest match in the data, not today: the source can lag behind.
-    players = pd.read_csv(RAW_DIR / "players.csv")
     data_date = pd.read_csv(RAW_DIR / "games.csv", usecols=["date"], parse_dates=["date"])["date"].max()
-    added = archive(players, data_date)
-    print(f"International caps history ({data_date.date()}): {added} changed players recorded in {HISTORY_PATH}")
+    SOURCE_DATE_PATH.write_text(f"{data_date:%Y-%m-%d}\n")
+    print(f"Newest match in the data: {data_date.date()} (written to {SOURCE_DATE_PATH})")
+
+    # players.csv only has the latest caps: save them before the next download.
+    players = pd.read_csv(RAW_DIR / "players.csv")
+    added = archive(players, data_date, previous=args.previous_history)
+    print(f"International caps history: {added} changed players recorded in {HISTORY_PATH}")
 
 
 if __name__ == "__main__":

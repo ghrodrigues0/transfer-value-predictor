@@ -43,3 +43,20 @@ def test_history_too_short_gives_unknown_change(tmp_path):
     out = caps_as_of(load_history(path), [1], pd.Timestamp("2027-01-01"))
     assert out.loc[1, "intl_caps"] == 10
     assert np.isnan(out.loc[1, "intl_caps_12m"])
+
+
+def test_previous_copy_is_merged_so_history_accumulates(tmp_path):
+    # The run's checkout only has the old committed file; the release has a newer one.
+    repo, release = tmp_path / "repo.csv", tmp_path / "release.csv"
+    archive(players(10, 0), pd.Timestamp("2026-07-06"), repo)
+    archive(players(10, 0), pd.Timestamp("2026-07-06"), release)
+    archive(players(12, 0), pd.Timestamp("2026-10-01"), release)
+
+    assert archive(players(13, 0), pd.Timestamp("2026-11-01"), repo, previous=release) == 1
+    history = load_history(repo)
+    assert list(history.loc[history["player_id"] == 1, "international_caps"]) == [10, 12, 13]
+
+
+def test_merge_without_previous_file_keeps_working(tmp_path):
+    path = tmp_path / "caps.csv"
+    assert archive(players(10, 0), pd.Timestamp("2026-07-06"), path, previous=tmp_path / "none.csv") == 2

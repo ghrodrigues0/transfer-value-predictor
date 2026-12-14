@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 6 2 * *"  # 06:00 UTC on the 2nd of every month
   workflow_dispatch:      # "Run workflow" button in the Actions tab
+    inputs:
+      force:
+        description: "Retrain and publish even if the data hasn't changed"
+        type: boolean
+        default: false
 
 permissions:
   contents: write  # needed to publish the release, not to push commits
@@ -11,6 +16,8 @@ permissions:
 jobs:
   train-and-publish:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -20,19 +27,42 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest tests
 
-      - name: Run the pipeline
+      # The caps history and the data date of the last release, so this run can build on them.
+      # The first run has no release yet; that's fine.
+      - name: Get the previous release's files
         run: |
-          python src/download_data.py
+          mkdir -p previous
+          gh release download model-latest -D previous \
+            -p international_caps.csv -p source_date.txt || echo "No previous release files"
+
+      - name: Download data
+        run: python src/download_data.py --previous-history previous/international_caps.csv
+
+      - name: Is the data new?
+        id: data
+        run: python src/check_release.py fresh data/raw/source_date.txt previous/source_date.txt >> "$GITHUB_OUTPUT"
+
+      - name: Nothing new
+        if: steps.data.outputs.fresh != 'true' && !inputs.force
+        run: echo "::notice::The source has no new data since the last release. Nothing was retrained or published."
+
+      - name: Build and train
+        if: steps.data.outputs.fresh == 'true' || inputs.force
+        run: |
           python src/build_dataset.py
           python src/build_current_squad.py
           python src/train_model.py | tee train_report.txt
 
+      # Fails the run (and GitHub emails you) instead of publishing a model worse than naive.
+      - name: Quality gate
+        if: steps.data.outputs.fresh == 'true' || inputs.force
+        run: python src/check_release.py gate models/metrics.json
+
       - name: Publish to the model-latest release
-        env:
-          GH_TOKEN: ${{ github.token }}
+        if: steps.data.outputs.fresh == 'true' || inputs.force
         run: |
           {
-            echo "Built on $(date -u +%Y-%m-%d) by the monthly workflow."
+            echo "Built on $(date -u +%Y-%m-%d) by the monthly workflow, data up to $(cat data/raw/source_date.txt)."
             echo
             echo '```'
             cat train_report.txt
@@ -45,6 +75,8 @@ jobs:
           fi
           gh release upload model-latest \
             models/value_model.joblib \
+            models/metrics.json \
             data/processed/current_squad.csv \
             data/history/international_caps.csv \
+            data/raw/source_date.txt \
             --clobber
