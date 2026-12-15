@@ -7,7 +7,13 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from train_model import errors, quality_gate, score_window  # noqa: E402
+from train_model import (  # noqa: E402
+    direction_scores,
+    errors,
+    quality_gate,
+    score_forecast_window,
+    score_window,
+)
 
 
 def make_window():
@@ -47,3 +53,24 @@ def test_quality_gate():
     lost = [{"gbm_beats_naive_mae": b} for b in (True, False, False, True)]
     assert quality_gate(won)["passed"]
     assert not quality_gate(lost)["passed"]
+
+
+def test_direction_scores():
+    now = [10, 10, 10, 10]
+    actual = [12, 10, 8, 7]       # up, unchanged, down, down
+    predicted = [12, 9.5, 8, 11.5]  # up call, no call (-5%), down call, up call (wrong)
+    d = direction_scores(now, actual, predicted)
+    assert d["up_calls"] == 2 and d["up_hit_rate"] == 0.5
+    assert d["down_calls"] == 1 and d["down_hit_rate"] == 1.0
+    assert d["up_base_rate"] == 0.25 and d["down_base_rate"] == 0.5
+
+
+def test_forecast_naive_is_todays_value():
+    window = pd.DataFrame({
+        "next_value_in_eur": [12e6, 8e6],
+        "value_now": [10e6, 10e6],
+    })
+    w = score_forecast_window(window, {"gbm": np.array([12e6, 8e6])})
+    assert w["errors"]["naive"]["mae_eur"] == 2e6
+    assert w["errors"]["gbm"]["mae_eur"] == 0
+    assert w["gbm_beats_naive_mae"]

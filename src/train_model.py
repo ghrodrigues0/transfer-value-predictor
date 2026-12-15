@@ -1,4 +1,11 @@
-"""Train the value model and check, window by window, that it beats the naive baseline."""
+"""Train the value models and check, window by window, that they beat the naive baselines.
+
+Two models:
+- value model: Transfermarkt's value at a snapshot, from stats and value history at least
+  180 days old (what the app shows today);
+- forecast model: the value at the NEXT window, six months later, from everything known at the
+  snapshot, including the latest value. Its naive baseline is "the value stays the same".
+"""
 import json
 from pathlib import Path
 
@@ -12,7 +19,14 @@ from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
-from features import CATEGORICAL_FEATURES, FEATURE_COLUMNS, NUMERIC_FEATURES, predict_values
+from features import (
+    CATEGORICAL_FEATURES,
+    FEATURE_COLUMNS,
+    NUMERIC_FEATURES,
+    RECENT_VALUE_FEATURES,
+    predict_next_values,
+    predict_values,
+)
 
 PROCESSED_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
@@ -21,6 +35,11 @@ TARGET = "market_value_in_eur"
 BACKTEST_WINDOWS = 4  # two years, one window at a time
 MIN_WINDOWS_WON = 3   # the model must beat naive on MAE in at least this many of them
 
+FORECAST_TARGET = "next_value_in_eur"
+FORECAST_NUMERIC = NUMERIC_FEATURES + RECENT_VALUE_FEATURES
+FORECAST_COLUMNS = FORECAST_NUMERIC + CATEGORICAL_FEATURES
+MOVE_THRESHOLD = 0.10  # a forecast "calls" a move when it is at least 10% away from today's value
+
 
 def load_dataset() -> pd.DataFrame:
     df = pd.read_csv(PROCESSED_DIR / "pl_player_snapshots.csv", parse_dates=["snapshot_date"])
@@ -28,16 +47,16 @@ def load_dataset() -> pd.DataFrame:
     return df[df[TARGET] > 0]
 
 
-def build_gbm() -> Pipeline:
+def build_gbm(numeric: list = NUMERIC_FEATURES) -> Pipeline:
     preprocess = ColumnTransformer(
         [
-            ("num", "passthrough", NUMERIC_FEATURES),
+            ("num", "passthrough", numeric),
             ("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=np.nan,
                                    encoded_missing_value=np.nan), CATEGORICAL_FEATURES),
         ],
         verbose_feature_names_out=False,
     )
-    n_num = len(NUMERIC_FEATURES)
+    n_num = len(numeric)
     categorical_mask = [False] * n_num + [True] * len(CATEGORICAL_FEATURES)
     model = HistGradientBoostingRegressor(
         categorical_features=categorical_mask,
@@ -52,12 +71,12 @@ def build_gbm() -> Pipeline:
     return Pipeline([("preprocess", preprocess), ("model", model)])
 
 
-def build_ridge() -> Pipeline:
+def build_ridge(numeric: list = NUMERIC_FEATURES) -> Pipeline:
     preprocess = ColumnTransformer([
         ("num", Pipeline([
             ("impute", SimpleImputer(strategy="median", add_indicator=True)),
             ("scale", StandardScaler()),
-        ]), NUMERIC_FEATURES),
+        ]), numeric),
         ("cat", Pipeline([
             ("impute", SimpleImputer(strategy="constant", fill_value="missing")),
             ("onehot", OneHotEncoder(handle_unknown="ignore")),
@@ -145,6 +164,92 @@ def print_window(w: dict) -> None:
           f"| no prev value: {w['rows'] - w['rows_with_prev']:>3} rows, gbm {no_prev_text}   {verdict}")
 
 
+def load_forecast_dataset(df: pd.DataFrame) -> pd.DataFrame:
+    """Rows with both today's value and the value at the next window."""
+    df = df.dropna(subset=[FORECAST_TARGET, "value_now"])
+    return df[(df[FORECAST_TARGET] > 0) & (df["value_now"] > 0)]
+
+
+def forecast_change(df: pd.DataFrame) -> pd.Series:
+    return np.log1p(df[FORECAST_TARGET]) - df["log_value_now"]
+
+
+def fit_forecast(df: pd.DataFrame) -> dict:
+    """How far the value moves by the next window, as used by predict_next_values()."""
+    return {
+        "change_model": build_gbm(FORECAST_NUMERIC).fit(df[FORECAST_COLUMNS], forecast_change(df)),
+        "features": FORECAST_COLUMNS,
+    }
+
+
+def direction_scores(now, actual, predicted) -> dict:
+    """When the forecast calls a move of MOVE_THRESHOLD or more, how often the value really moved
+    that way, next to how often any player's value did (the hit rate of always guessing that way)."""
+    now, actual, predicted = (np.asarray(a, dtype=float) for a in (now, actual, predicted))
+    move = np.log(predicted / now)
+    threshold = np.log1p(MOVE_THRESHOLD)
+    out = {}
+    for name, called, happened in (
+        ("up", move >= threshold, actual > now),
+        ("down", move <= -threshold, actual < now),
+    ):
+        out[f"{name}_calls"] = int(called.sum())
+        out[f"{name}_hit_rate"] = float(happened[called].mean()) if called.any() else None
+        out[f"{name}_base_rate"] = float(happened.mean()) if len(happened) else None
+    return out
+
+
+def score_forecast_window(test_df: pd.DataFrame, predictions: dict) -> dict:
+    """Every model on the same rows; naive is today's value, unchanged."""
+    y = test_df[FORECAST_TARGET].to_numpy()
+    now = test_df["value_now"].to_numpy()
+    preds = {"naive": now, **predictions}
+    result = {
+        "rows": int(len(test_df)),
+        "errors": {name: errors(y, p) for name, p in preds.items()},
+        "direction": direction_scores(now, y, predictions["gbm"]),
+    }
+    gbm, naive = result["errors"]["gbm"], result["errors"]["naive"]
+    result["gbm_beats_naive_mae"] = bool(len(y) and gbm["mae_eur"] < naive["mae_eur"])
+    return result
+
+
+def forecast_backtest(df: pd.DataFrame, n_windows: int = BACKTEST_WINDOWS) -> list:
+    """Forecast from each test snapshot to the next window, trained only on earlier snapshots
+    (whose next window is at or before the test snapshot, so their targets were already known)."""
+    snapshots = sorted(df["snapshot_date"].unique())
+    results = []
+    for snapshot in snapshots[-n_windows:]:
+        train_df, test_df = df[df["snapshot_date"] < snapshot], df[df["snapshot_date"] == snapshot]
+        ridge = build_ridge(FORECAST_NUMERIC).fit(train_df[FORECAST_COLUMNS], forecast_change(train_df))
+        predictions = {
+            "ridge": np.expm1(test_df["log_value_now"].to_numpy() + ridge.predict(test_df[FORECAST_COLUMNS])),
+            "gbm": predict_next_values(fit_forecast(train_df), test_df).to_numpy(),
+        }
+        window = score_forecast_window(test_df, predictions)
+        window["snapshot"] = f"{pd.Timestamp(snapshot):%Y-%m-%d}"
+        window["window"] = test_df["window"].iloc[0]
+        results.append(window)
+    return results
+
+
+def print_forecast_window(w: dict) -> None:
+    cells = "   ".join(
+        f"{name} {e['median_pct']:5.1f}% / {e['mae_eur'] / 1e6:5.2f}M" for name, e in w["errors"].items()
+    )
+    d = w["direction"]
+
+    def calls(name):
+        if not d[f"{name}_calls"]:
+            return f"{name}: no calls"
+        return (f"{name} {d[f'{name}_calls']}x, right {d[f'{name}_hit_rate']:.0%} "
+                f"(any player {d[f'{name}_base_rate']:.0%})")
+
+    verdict = "gbm wins" if w["gbm_beats_naive_mae"] else "NAIVE WINS"
+    print(f"{w['snapshot']} {w['window']:<6} {w['rows']:>4} rows   {cells}   "
+          f"| {calls('up')}; {calls('down')}   {verdict}")
+
+
 def main():
     df = load_dataset()
     print(f"{len(df)} rows, snapshots {df['snapshot_date'].min():%Y-%m-%d} .. "
@@ -166,11 +271,33 @@ def main():
     joblib.dump(final, model_path)
     print(f"Final model (all {len(df)} rows) saved to {model_path}")
 
+    forecast_df = load_forecast_dataset(df)
+    print(f"\nForecast: value at the next window, {len(forecast_df)} rows with one. Backtest, same rows "
+          "for every model, naive = today's value unchanged.")
+    print(f"Median % error / MAE, then how often a forecast move of {MOVE_THRESHOLD:.0%}+ went the right way:\n")
+    forecast_windows = forecast_backtest(forecast_df)
+    for w in forecast_windows:
+        print_forecast_window(w)
+    forecast_gate = quality_gate(forecast_windows)
+    print(f"\nForecast quality gate: gbm beats naive on MAE in {forecast_gate['windows_won']}/"
+          f"{forecast_gate['windows']} windows (needs {forecast_gate['required']}): "
+          f"{'PASSED' if forecast_gate['passed'] else 'FAILED'}")
+
+    forecast_path = MODELS_DIR / "forecast_model.joblib"
+    joblib.dump(fit_forecast(forecast_df), forecast_path)
+    print(f"Final forecast model (all {len(forecast_df)} rows) saved to {forecast_path}")
+
     metrics = {
         "trained_on_rows": int(len(df)),
         "last_snapshot": f"{df['snapshot_date'].max():%Y-%m-%d}",
         "quality_gate": gate,
         "backtest": windows,
+        "forecast": {
+            "trained_on_rows": int(len(forecast_df)),
+            "move_threshold": MOVE_THRESHOLD,
+            "quality_gate": forecast_gate,
+            "backtest": forecast_windows,
+        },
     }
     metrics_path = MODELS_DIR / "metrics.json"
     metrics_path.write_text(json.dumps(metrics, indent=2))

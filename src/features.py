@@ -186,3 +186,9 @@ def predict_values(bundle: dict, df: pd.DataFrame) -> pd.Series:
     prev = df["log_prev_value"].to_numpy()
     log_value = np.where(np.isnan(prev), level, prev + change)
     return pd.Series(np.expm1(log_value), index=df.index)
+
+
+def predict_next_values(bundle: dict, df: pd.DataFrame) -> pd.Series:
+    """Forecast value in EUR at the next window: today's value plus the predicted change."""
+    change = bundle["change_model"].predict(df[bundle["features"]])
+    return pd.Series(np.expm1(df["log_value_now"].to_numpy() + change), index=df.index)

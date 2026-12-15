@@ -25,7 +25,7 @@ src/international_history.py dated history of international caps (data/history/)
 src/features.py              feature engineering shared by training and lookup
 src/build_dataset.py         build the training set (one row per PL player per snapshot)
 src/build_current_squad.py   build the lookup set (one row per current PL player)
-src/train_model.py           train the model and compare it with two baselines
+src/train_model.py           train the value and forecast models, backtest them against naive
 src/predict.py               CLI: look up a player, predicted vs. actual value
 app.py                       Streamlit dashboard with the same lookup
 tests/                       pytest tests
@@ -112,6 +112,27 @@ windows. MAE rather than median % error because it weighs expensive
 players more, and because in some windows (July 2024) Transfermarkt barely
 updated values, so naive wins on the median by standing still. The results
 go to `models/metrics.json`.
+
+### Forecast model (next window)
+
+`train_model.py` also trains a second model, saved as
+`models/forecast_model.joblib`: the value at the next window, six months
+after the snapshot. Because its target is in the future, it can use the
+latest value at the snapshot and how it moved over the last 6 and 12
+months (`RECENT_VALUE_FEATURES`); the value model can't, since there the
+latest value is the target itself. It predicts the change from today's
+value, and its naive baseline is "the value stays the same".
+
+The backtest scores the same four windows the same way, plus direction:
+when the forecast moves 10% or more from today's value, how often the real
+value moved that way, next to how often any player's did. With the data up
+to July 2026 it beats naive on MAE in 4 of 4 windows, but a Ridge
+regression on the same features does about as well, and the calls are
+lopsided: "down" calls were right 65 to 86% of the time (any player: 38 to
+54%), "up" calls only 39 to 51% (any player: 25 to 28%). It is much better
+at spotting falls than rises.
+
+The app doesn't use it yet.
 
 ## Setup
 
