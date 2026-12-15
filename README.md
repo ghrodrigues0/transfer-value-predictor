@@ -36,7 +36,11 @@ the same way at training and at lookup time:
 
 - `data/processed/pl_player_snapshots.csv` (training set): one row per
   player per snapshot, for players whose club was in the Premier League at
-  that date. Target: their Transfermarkt value at that date.
+  that date. Target: their Transfermarkt value at that date. Each row also
+  has `next_value_in_eur`, the value at the next window six months later,
+  in whatever league the player is by then (empty if Transfermarkt didn't
+  value them in that window), for forecasting. Before about 2018 most rows
+  have no next value: Transfermarkt valued players less often back then.
 - `data/processed/current_squad.csv` (lookup set): players currently on a
   Premier League club's books, at the latest snapshot. That snapshot is
   never used for training, so lookups are out-of-sample.

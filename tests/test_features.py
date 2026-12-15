@@ -30,9 +30,10 @@ def make_tables():
     ], ignore_index=True)
     club_games = pd.DataFrame({"club_id": 100, "date": dates_last_year.append(dates_year_before)})
     valuations = pd.DataFrame({
-        "player_id": [1, 2, 2],
-        "date": pd.to_datetime(["2024-06-01", "2024-06-01", "2025-06-15"]),
-        "market_value_in_eur": [10_000_000, 50_000_000, 999_000_000],
+        "player_id": [1, 2, 2, 2],
+        # The last one is after the snapshot: nothing may use it.
+        "date": pd.to_datetime(["2024-06-01", "2024-06-01", "2025-06-15", "2025-08-01"]),
+        "market_value_in_eur": [10_000_000, 50_000_000, 999_000_000, 1],
     })
     return players, appearances, club_games, valuations
 
@@ -67,3 +68,12 @@ def test_previous_value_never_uses_recent_valuations():
     df = run()
     assert df.loc["Injured", "prev_value"] == 50_000_000
     assert df.loc["Injured", "log_max_value"] == np.log1p(50_000_000)
+
+
+def test_recent_value_is_the_latest_up_to_the_snapshot():
+    df = run()
+    assert df.loc["Injured", "value_now"] == 999_000_000  # not the 1 EUR valuation after the snapshot
+    assert df.loc["Injured", "days_since_valuation"] == 16
+    assert df.loc["Injured", "log_change_now_12m"] == np.log1p(999_000_000) - np.log1p(50_000_000)
+    assert df.loc["Regular", "value_now"] == 10_000_000
+    assert df.loc["Regular", "log_change_now_12m"] == 0  # same single valuation a year ago and now

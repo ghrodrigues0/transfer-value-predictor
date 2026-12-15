@@ -30,6 +30,15 @@ NUMERIC_FEATURES = [
 ]
 CATEGORICAL_FEATURES = ["position", "sub_position"]
 
+# The latest valuations, with no lag. For forecasting the NEXT window's value only: at a snapshot
+# the latest valuation is that snapshot's own target, so these must never be used to predict it.
+RECENT_VALUE_FEATURES = [
+    "log_value_now",
+    "log_change_now_6m",
+    "log_change_now_12m",
+    "days_since_valuation",
+]
+
 # Reporting column only: as a feature it made the model slightly worse.
 WINDOWS = {1: "winter", 7: "summer"}
 FEATURE_COLUMNS = NUMERIC_FEATURES + CATEGORICAL_FEATURES
@@ -111,6 +120,22 @@ def _value_features(valuations, player_ids, snapshot):
     return out
 
 
+def _recent_value_features(valuations, player_ids, snapshot):
+    val = valuations[valuations["player_id"].isin(player_ids) & (valuations["date"] <= snapshot)]
+    val = val.sort_values("date")
+    latest = val.groupby("player_id").tail(1).set_index("player_id")
+    value_6m_ago = val[val["date"] <= snapshot - pd.Timedelta(days=182)].groupby("player_id")["market_value_in_eur"].last()
+    value_12m_ago = val[val["date"] <= snapshot - pd.Timedelta(days=365)].groupby("player_id")["market_value_in_eur"].last()
+
+    out = pd.DataFrame(index=pd.Index(player_ids, name="player_id"))
+    out["value_now"] = latest["market_value_in_eur"]
+    out["log_value_now"] = np.log1p(out["value_now"])
+    out["log_change_now_6m"] = out["log_value_now"] - np.log1p(value_6m_ago)
+    out["log_change_now_12m"] = out["log_value_now"] - np.log1p(value_12m_ago)
+    out["days_since_valuation"] = (snapshot - latest["date"]).dt.days
+    return out
+
+
 def build_features(snapshot_rows, players, appearances, club_games, valuations):
     """snapshot_rows needs player_id and snapshot_date; other columns are kept."""
     parts = []
@@ -128,10 +153,11 @@ def build_features(snapshot_rows, players, appearances, club_games, valuations):
         last_match = apps[apps["date"] <= snapshot].groupby("player_id")["date"].max()
         days_since = ((snapshot - last_match).dt.days).clip(upper=MAX_DAYS_SINCE_MATCH).rename("days_since_last_match")
         values = _value_features(valuations, ids, snapshot)
+        recent = _recent_value_features(valuations, ids, snapshot)
 
         feats = (
             rows.set_index("player_id")
-            .join(last12).join(prev12).join(days_since).join(values)
+            .join(last12).join(prev12).join(days_since).join(values).join(recent)
             .reset_index()
         )
         parts.append(feats)

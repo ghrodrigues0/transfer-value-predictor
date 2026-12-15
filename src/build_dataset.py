@@ -1,4 +1,8 @@
-"""Training set: one row per Premier League player per snapshot (1 January and 1 July)."""
+"""Training set: one row per Premier League player per snapshot (1 January and 1 July).
+
+Each row has two targets: the value at the snapshot itself (market_value_in_eur) and the value at
+the next window, six months later, in any league (next_value_in_eur), for forecasting.
+"""
 from pathlib import Path
 
 import pandas as pd
@@ -23,20 +27,44 @@ def current_snapshot(valuations: pd.DataFrame) -> pd.Timestamp:
     return snapshot_dates(newest, newest + pd.DateOffset(months=7))[0]
 
 
-def snapshot_targets(valuations: pd.DataFrame, snapshot: pd.Timestamp) -> pd.DataFrame:
-    """Latest valuation in the TARGET_WINDOW_DAYS before the snapshot, Premier League players only."""
+def next_snapshot(snapshot: pd.Timestamp) -> pd.Timestamp:
+    """The window opening after this one."""
+    return snapshot_dates(snapshot + pd.Timedelta(days=1), snapshot + pd.DateOffset(months=7))[0]
+
+
+def snapshot_targets(valuations: pd.DataFrame, snapshot: pd.Timestamp,
+                     league: str | None = PREMIER_LEAGUE_ID) -> pd.DataFrame:
+    """Latest valuation in the TARGET_WINDOW_DAYS before the snapshot, for players in `league`
+    at that valuation (None: any league)."""
     window = valuations[
         (valuations["date"] > snapshot - pd.Timedelta(days=TARGET_WINDOW_DAYS))
         & (valuations["date"] <= snapshot)
     ]
     latest = window.sort_values("date").groupby("player_id").tail(1)
-    latest = latest[latest["player_club_domestic_competition_id"] == PREMIER_LEAGUE_ID]
+    if league is not None:
+        latest = latest[latest["player_club_domestic_competition_id"] == league]
     return pd.DataFrame({
         "player_id": latest["player_id"].to_numpy(),
         "snapshot_date": snapshot,
         "valuation_date": latest["date"].to_numpy(),
         "market_value_in_eur": latest["market_value_in_eur"].to_numpy(),
     })
+
+
+def attach_next_values(targets: pd.DataFrame, valuations: pd.DataFrame) -> pd.DataFrame:
+    """Add the value at the next window, wherever the player is by then; NaN if there is none
+    (no valuation in that window, or the window hasn't happened yet)."""
+    parts = []
+    for snapshot, rows in targets.groupby("snapshot_date"):
+        upcoming = next_snapshot(pd.Timestamp(snapshot))
+        later = snapshot_targets(valuations, upcoming, league=None).rename(columns={
+            "market_value_in_eur": "next_value_in_eur", "valuation_date": "next_valuation_date",
+        })
+        rows = rows.merge(later[["player_id", "next_value_in_eur", "next_valuation_date"]],
+                          on="player_id", how="left")
+        rows["next_snapshot_date"] = upcoming
+        parts.append(rows)
+    return pd.concat(parts, ignore_index=True)
 
 
 def main():
@@ -49,6 +77,8 @@ def main():
 
     targets = pd.concat([snapshot_targets(valuations, s) for s in snapshots], ignore_index=True)
     print(f"Premier League player-snapshots with a target value: {len(targets)}")
+    targets = attach_next_values(targets, valuations)
+    print(f"  of which with a value at the next window: {targets['next_value_in_eur'].notna().sum()}")
 
     final = build_features(targets, players, appearances, club_games, valuations)
     final = final.dropna(subset=["age", "position", "market_value_in_eur"])
