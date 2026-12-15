@@ -26,7 +26,7 @@ src/features.py              feature engineering shared by training and lookup
 src/build_dataset.py         build the training set (one row per PL player per snapshot)
 src/build_current_squad.py   build the lookup set (one row per current PL player)
 src/train_model.py           train the value and forecast models, backtest them against naive
-src/predict.py               CLI: look up a player, predicted vs. actual value
+src/predict.py               CLI: look up a player, value now and forecast for the next window
 app.py                       Streamlit dashboard with the same lookup
 tests/                       pytest tests
 ```
@@ -132,7 +132,11 @@ lopsided: "down" calls were right 65 to 86% of the time (any player: 38 to
 54%), "up" calls only 39 to 51% (any player: 25 to 28%). It is much better
 at spotting falls than rises.
 
-The app doesn't use it yet.
+The app and `predict.py` use the forecast model: each player's value now,
+the forecast for the next window and, next to it, how reliable that kind
+of call (rise or fall) was in the backtest. The value model is still
+trained and backtested, and both must pass their quality gate for the
+monthly workflow to publish.
 
 ## Setup
 
@@ -245,7 +249,7 @@ features: on past snapshots they would leak the future.
   4. rebuilds the datasets and trains the model;
   5. fails, publishing nothing, if the model misses the quality gate
      (`src/check_release.py gate`);
-  6. uploads `value_model.joblib`, `metrics.json`, `current_squad.csv`,
+  6. uploads `value_model.joblib`, `forecast_model.joblib`, `metrics.json`, `current_squad.csv`,
      `international_caps.csv` and `source_date.txt` to the `model-latest`
      GitHub release.
 

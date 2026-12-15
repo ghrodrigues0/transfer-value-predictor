@@ -11,11 +11,12 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from currency import CURRENCIES, FALLBACK_RATES, fetch_rates, format_money  # noqa: E402
-from features import predict_values  # noqa: E402
+from build_dataset import next_snapshot  # noqa: E402
+from features import predict_next_values  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 SQUAD_PATH = ROOT / "data" / "processed" / "current_squad.csv"
-MODEL_PATH = ROOT / "models" / "value_model.joblib"
+MODEL_PATH = ROOT / "models" / "forecast_model.joblib"
 METRICS_PATH = ROOT / "models" / "metrics.json"
 # Release files go here, one folder per version, so they never shadow your own pipeline's files.
 RELEASE_CACHE = ROOT / ".release_cache"
@@ -24,6 +25,7 @@ RELEASE_CACHE = ROOT / ".release_cache"
 RELEASE_URL = "https://github.com/ghrodrigues0/transfer-value-predictor/releases/download/model-latest"
 RELEASE_CHECK_SECONDS = 3600
 LOW_MINUTES = 900
+MOVE_THRESHOLD_PCT = 10  # same as MOVE_THRESHOLD in train_model.py
 RANK_MIN_VALUE_EUR = 5_000_000  # below this, small absolute gaps become huge percentages
 RATES_REFRESH_SECONDS = 12 * 3600
 
@@ -36,13 +38,16 @@ def using_local_files() -> bool:
 
 @st.cache_data(ttl=RELEASE_CHECK_SECONDS, show_spinner=False)
 def release_version() -> str:
-    """Date of the data behind the latest release, checked at most once an hour."""
-    try:
-        response = requests.get(f"{RELEASE_URL}/source_date.txt", timeout=10)
-        response.raise_for_status()
-        return response.text.strip()
-    except requests.RequestException:
-        return "unknown"
+    """Which release is live, checked at most once an hour: "<data date>+run<id>", so that a
+    forced retrain on the same data is a new version too. Older releases only have the date."""
+    for name in ("release_version.txt", "source_date.txt"):
+        try:
+            response = requests.get(f"{RELEASE_URL}/{name}", timeout=10)
+            response.raise_for_status()
+            return response.text.strip()
+        except requests.RequestException:
+            continue
+    return "unknown"
 
 
 def current_version() -> str:
@@ -114,15 +119,34 @@ def currency_picker() -> str:
     return choice
 
 
-def backtest_caption(metrics: dict | None) -> str:
-    if not metrics:
-        return ""
-    last = metrics["backtest"][-1]
-    gbm, naive = last["with_prev"]["gbm"], last["with_prev"]["naive"]
-    return (
-        f" Backtest on the {last['snapshot']} window: median error {gbm['median_pct']:.1f}% "
-        f"(keeping the previous value unchanged: {naive['median_pct']:.1f}%)."
-    )
+def call_record(metrics: dict | None) -> dict:
+    """Backtest hit rates of the forecast's up and down calls, pooled over the windows."""
+    if not metrics or "forecast" not in metrics:
+        return {}
+    out = {}
+    for name in ("up", "down"):
+        windows = [w["direction"] for w in metrics["forecast"]["backtest"] if w["direction"][f"{name}_calls"]]
+        calls = sum(d[f"{name}_calls"] for d in windows)
+        if calls:
+            out[name] = {
+                "hit": sum(d[f"{name}_hit_rate"] * d[f"{name}_calls"] for d in windows) / calls,
+                "base": sum(d[f"{name}_base_rate"] for d in windows) / len(windows),
+                "calls": calls,
+            }
+    return out
+
+
+def call_note(change_pct: float, record: dict) -> str:
+    if change_pct >= MOVE_THRESHOLD_PCT and "up" in record:
+        r = record["up"]
+        return (f"The model expects a rise. In the backtest its rise calls were right "
+                f"{r['hit']:.0%} of the time (any player rose {r['base']:.0%} of the time): "
+                "a weak signal, treat it as a maybe.")
+    if change_pct <= -MOVE_THRESHOLD_PCT and "down" in record:
+        r = record["down"]
+        return (f"The model expects a fall. In the backtest its fall calls were right "
+                f"{r['hit']:.0%} of the time (any player fell {r['base']:.0%} of the time).")
+    return (f"Less than {MOVE_THRESHOLD_PCT}% either way: the model doesn't expect a clear move.")
 
 
 def main():
@@ -151,30 +175,24 @@ def main():
         )
         st.stop()
     metrics = load_metrics(version)
+    record = call_record(metrics)
 
-    snapshot = str(squad["snapshot_date"].iloc[0])[:10]
+    snapshot = pd.Timestamp(str(squad["snapshot_date"].iloc[0])[:10])
+    target_date = next_snapshot(snapshot)
     st.caption(
-        f"Estimates Transfermarkt's market value on {snapshot}, the opening of the first "
-        "transfer window after the newest data. It is an estimate of Transfermarkt's valuation, "
-        "not a transfer fee: "
-        "clubs pay more or less than that depending on contract length and negotiation. "
-        "Gradient boosting trained on past Premier League windows (1 January and 1 July), from "
-        "the last two years of club football, age, position and the player's value history."
-        + backtest_caption(metrics)
+        f"Forecasts each Premier League player's Transfermarkt value on {target_date:%d %B %Y} "
+        f"(the next transfer window) from what is known on {snapshot:%d %B %Y}: the current "
+        "value and how it moved, the last two years of club football, age and position. It "
+        "forecasts Transfermarkt's number, not a transfer fee."
     )
-    source = "your local pipeline run" if version.startswith("local-") else f"data up to {version}"
+    source = "your local pipeline run" if version.startswith("local-") else f"data up to {version.split('+')[0]}"
     st.caption(f"Model and squad: {source}. The app checks for a newer release every hour. "
                + ("" if currency == "EUR" else rates_note))
 
-    squad = squad.rename(columns={"market_value_in_eur": "transfermarkt_value_in_eur"})
-    squad = squad[squad["transfermarkt_value_in_eur"] > 0]
-    squad["model_value_in_eur"] = predict_values(model, squad)
-    squad["diff_pct"] = (
-        (squad["model_value_in_eur"] - squad["transfermarkt_value_in_eur"])
-        / squad["transfermarkt_value_in_eur"]
-        * 100
-    )
-    squad["has_history"] = squad["prev_value"].notna()
+    squad = squad.rename(columns={"value_now": "transfermarkt_value_in_eur"})
+    squad = squad[squad["transfermarkt_value_in_eur"] > 0].copy()
+    squad["forecast_in_eur"] = predict_next_values(model, squad)
+    squad["change_pct"] = (squad["forecast_in_eur"] / squad["transfermarkt_value_in_eur"] - 1) * 100
 
     col1, col2 = st.columns([1, 2])
 
@@ -183,93 +201,76 @@ def main():
         name = st.selectbox("Player", sorted(squad["name"].unique()))
         row = squad[squad["name"] == name].iloc[0]
 
+        st.metric("Transfermarkt value now", money(row["transfermarkt_value_in_eur"]))
         st.metric(
-            "Model estimate",
-            money(row["model_value_in_eur"]),
-            delta=f"{row['diff_pct']:+.1f}% vs Transfermarkt",
-            delta_color="off",
+            f"Forecast for {target_date:%d %b %Y}",
+            money(row["forecast_in_eur"]),
+            delta=f"{row['change_pct']:+.1f}%",
         )
-        st.metric("Current Transfermarkt value", money(row["transfermarkt_value_in_eur"]))
+        st.caption(call_note(row["change_pct"], record))
         st.write(
             f"Last 12 months: **{int(row['goals_12m'])}** goals, **{int(row['assists_12m'])}** assists, "
             f"**{int(row['minutes_12m'])}** minutes (**{row['availability_12m']:.0%}** of club minutes), "
-            f"age **{row['age']:.1f}**, position **{row['position']}** "
-            f"(snapshot {str(row['snapshot_date'])[:10]}, {row['window']} window)"
+            f"age **{row['age']:.1f}**, position **{row['position']}**"
         )
-        if row["has_history"]:
-            st.caption(f"Previous market value: {money(row['prev_value'])}")
-        else:
-            st.warning(
-                "No market value from at least six months ago, so the model can't start from "
-                "one. For players like this the backtest error is 50 to 90%: treat this "
-                "estimate as a rough guess."
-            )
         if row["minutes_12m"] < LOW_MINUTES:
             st.caption(
                 f"Under {LOW_MINUTES} minutes in the last 12 months (injury or little game time). "
-                "The estimate leans on the previous value and the season before."
+                "The forecast leans on the current value and the season before."
             )
 
     with col2:
-        st.subheader("Model estimate vs. Transfermarkt value, current squad")
-        chart_df = squad[["name", "transfermarkt_value_in_eur", "model_value_in_eur"]].copy()
+        st.subheader("Forecast vs. current value, current squad")
+        chart_df = squad[["name", "transfermarkt_value_in_eur", "forecast_in_eur", "change_pct"]].copy()
         chart_df["transfermarkt_value"] = chart_df["transfermarkt_value_in_eur"] * rate
-        chart_df["model_value"] = chart_df["model_value_in_eur"].clip(lower=1) * rate
-
+        chart_df["forecast"] = chart_df["forecast_in_eur"].clip(lower=1) * rate
         scatter = (
             alt.Chart(chart_df)
             .mark_circle(size=60, opacity=0.6)
             .encode(
                 x=alt.X("transfermarkt_value", scale=alt.Scale(type="log"),
-                        title=f"Transfermarkt value ({currency}, log scale)"),
-                y=alt.Y("model_value", scale=alt.Scale(type="log"),
-                        title=f"Model estimate ({currency}, log scale)"),
+                        title=f"Transfermarkt value now ({currency}, log scale)"),
+                y=alt.Y("forecast", scale=alt.Scale(type="log"),
+                        title=f"Forecast for {target_date:%b %Y} ({currency}, log scale)"),
                 tooltip=[
                     alt.Tooltip("name", title="Player"),
-                    alt.Tooltip("transfermarkt_value", title=f"Transfermarkt ({currency})", format=",.0f"),
-                    alt.Tooltip("model_value", title=f"Model estimate ({currency})", format=",.0f"),
+                    alt.Tooltip("transfermarkt_value", title=f"Now ({currency})", format=",.0f"),
+                    alt.Tooltip("forecast", title=f"Forecast ({currency})", format=",.0f"),
+                    alt.Tooltip("change_pct", title="Change (%)", format="+.1f"),
                 ],
             )
         )
         diag_df = pd.DataFrame({"x": [1e5 * rate, 3e8 * rate]})
         diagonal = alt.Chart(diag_df).mark_line(color="gray", strokeDash=[4, 4]).encode(x="x", y="x")
         st.altair_chart(scatter + diagonal, width="stretch")
-        st.caption(
-            "On the dashed line the model agrees with Transfermarkt. Above it, the player's stats and "
-            "value history point to a higher value than Transfermarkt's; below it, to a lower one. "
-            "It is not a forecast: in the backtest, these gaps did not predict which way "
-            "Transfermarkt moved at its next update."
-        )
+        st.caption("On the dashed line the value stays the same. Above it the model expects a "
+                   "rise, below it a fall. Its fall calls have been far more reliable than its rise calls.")
 
-    st.subheader("Where the model disagrees most with Transfermarkt")
-    st.caption(
-        f"Players with a value history and a Transfermarkt value of at least "
-        f"{money(RANK_MIN_VALUE_EUR)}. Without a history the estimate is too rough to rank, and "
-        "below that value a gap of a few hundred thousand shows up as a huge percentage."
-    )
+    st.subheader("Biggest expected moves")
+    st.caption(f"Players worth at least {money(RANK_MIN_VALUE_EUR)} now: below that, small "
+               "absolute moves show up as huge percentages.")
     ranked = squad.loc[
-        squad["has_history"] & (squad["transfermarkt_value_in_eur"] >= RANK_MIN_VALUE_EUR),
-        ["name", "transfermarkt_value_in_eur", "model_value_in_eur", "diff_pct"],
-    ].sort_values("diff_pct", ascending=False)
+        squad["transfermarkt_value_in_eur"] >= RANK_MIN_VALUE_EUR,
+        ["name", "transfermarkt_value_in_eur", "forecast_in_eur", "change_pct"],
+    ].sort_values("change_pct")
     ranked["transfermarkt_value"] = ranked.pop("transfermarkt_value_in_eur") * rate
-    ranked["model_value"] = ranked.pop("model_value_in_eur") * rate
-    ranked = ranked[["name", "transfermarkt_value", "model_value", "diff_pct"]]
-    ranked_column_config = {
+    ranked["forecast"] = ranked.pop("forecast_in_eur") * rate
+    ranked = ranked[["name", "transfermarkt_value", "forecast", "change_pct"]]
+    column_config = {
         "name": st.column_config.TextColumn("Player"),
-        "transfermarkt_value": st.column_config.NumberColumn("Transfermarkt value", format=f"{symbol} %,d"),
-        "model_value": st.column_config.NumberColumn("Model estimate", format=f"{symbol} %,d"),
-        "diff_pct": st.column_config.NumberColumn("Difference", format="%+.1f%%"),
+        "transfermarkt_value": st.column_config.NumberColumn("Value now", format=f"{symbol} %,d"),
+        "forecast": st.column_config.NumberColumn(f"Forecast {target_date:%b %Y}", format=f"{symbol} %,d"),
+        "change_pct": st.column_config.NumberColumn("Change", format="%+.1f%%"),
     }
-    tab1, tab2 = st.tabs(["Model above Transfermarkt", "Model below Transfermarkt"])
+    tab1, tab2 = st.tabs(["Expected falls", "Expected rises"])
     with tab1:
-        st.dataframe(ranked.head(15), width="stretch", hide_index=True, column_config=ranked_column_config)
+        st.dataframe(ranked.head(15), width="stretch", hide_index=True, column_config=column_config)
     with tab2:
-        st.dataframe(
-            ranked.tail(15).sort_values("diff_pct"),
-            width="stretch",
-            hide_index=True,
-            column_config=ranked_column_config,
-        )
+        st.dataframe(ranked.tail(15).sort_values("change_pct", ascending=False), width="stretch",
+                     hide_index=True, column_config=column_config)
+        if "up" in record:
+            st.caption(f"Rise calls were right {record['up']['hit']:.0%} of the time in the backtest: "
+                       "read this list as candidates, not predictions.")
 
 
 if __name__ == "__main__":

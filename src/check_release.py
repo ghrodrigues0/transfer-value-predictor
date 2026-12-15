@@ -3,7 +3,7 @@
   python src/check_release.py fresh CURRENT_DATE_FILE PREVIOUS_DATE_FILE
       prints fresh=true or fresh=false: is the data newer than the last release's?
   python src/check_release.py gate METRICS_FILE
-      exits with an error if the model failed the quality gate in train_model.py
+      exits with an error if any model failed its quality gate in train_model.py
 """
 import json
 import sys
@@ -17,8 +17,16 @@ def is_fresh(current_date_file: Path, previous_date_file: Path) -> bool:
     return current_date_file.read_text().strip() > previous_date_file.read_text().strip()
 
 
+def gates(metrics: dict) -> dict:
+    """Every quality gate in the metrics: the value model's and, if present, the forecast's."""
+    found = {"value model": metrics["quality_gate"]}
+    if "forecast" in metrics:
+        found["forecast"] = metrics["forecast"]["quality_gate"]
+    return found
+
+
 def gate_passed(metrics_file: Path) -> bool:
-    return bool(json.loads(metrics_file.read_text())["quality_gate"]["passed"])
+    return all(g["passed"] for g in gates(json.loads(metrics_file.read_text())).values())
 
 
 def main(argv: list) -> int:
@@ -31,9 +39,9 @@ def main(argv: list) -> int:
         print(f"fresh={'true' if fresh else 'false'}")
         return 0
     if command == "gate":
-        gate = json.loads(Path(paths[0]).read_text())["quality_gate"]
-        print(f"Quality gate: {gate['windows_won']}/{gate['windows']} windows won, "
-              f"{gate['required']} required")
+        for name, gate in gates(json.loads(Path(paths[0]).read_text())).items():
+            print(f"Quality gate, {name}: {gate['windows_won']}/{gate['windows']} windows won, "
+                  f"{gate['required']} required")
         return 0 if gate_passed(Path(paths[0])) else 1
     raise SystemExit(__doc__)
 

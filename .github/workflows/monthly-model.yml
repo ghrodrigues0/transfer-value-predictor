@@ -73,10 +73,13 @@ jobs:
           else
             gh release create model-latest --title "Latest model" --notes-file notes.md
           fi
+          echo "$(cat data/raw/source_date.txt)+run${GITHUB_RUN_ID}" > models/release_version.txt
           gh release upload model-latest \
             models/value_model.joblib \
+            models/forecast_model.joblib \
             models/metrics.json \
             data/processed/current_squad.csv \
             data/history/international_caps.csv \
             data/raw/source_date.txt \
+            models/release_version.txt \
             --clobber

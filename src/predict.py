@@ -1,4 +1,4 @@
-"""Compare predicted and actual value for a current Premier League player.
+"""Forecast a current Premier League player's value at the next transfer window.
 
 Usage: python src/predict.py "Bukayo Saka"
 """
@@ -8,7 +8,8 @@ from pathlib import Path
 import joblib
 import pandas as pd
 
-from features import predict_values
+from build_dataset import next_snapshot
+from features import predict_next_values
 
 PROCESSED_DIR = Path(__file__).resolve().parent.parent / "data" / "processed"
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
@@ -32,27 +33,21 @@ def main():
     query = " ".join(sys.argv[1:])
 
     row = find_player(query)
-    bundle = joblib.load(MODELS_DIR / "value_model.joblib")
+    bundle = joblib.load(MODELS_DIR / "forecast_model.joblib")
     player = row.to_frame().T.infer_objects()
 
-    predicted_value = float(predict_values(bundle, player).iloc[0])
-    actual_value = row["market_value_in_eur"]
-    diff_pct = (predicted_value - actual_value) / actual_value * 100
-    verdict = ("model expects Transfermarkt to raise it" if diff_pct > 0
-               else "model expects Transfermarkt to lower it")
+    snapshot = pd.Timestamp(row["snapshot_date"])
+    forecast = float(predict_next_values(bundle, player).iloc[0])
+    now = row["value_now"]
+    change_pct = (forecast / now - 1) * 100
 
-    print(f"Player: {row['name']} (snapshot {row['snapshot_date']}, {row['window']} window)")
+    print(f"Player: {row['name']} (data as of {snapshot.date()})")
     print(f"Last 12 months: {int(row['goals_12m'])}G {int(row['assists_12m'])}A, "
           f"{int(row['minutes_12m'])} min ({row['availability_12m']:.0%} of club minutes), "
-          f"last club match {int(row['days_since_last_match'])} days before the snapshot")
-    if pd.notna(row["prev_value"]):
-        print(f"Previous market value: {row['prev_value']:,.0f} EUR")
-    else:
-        print("No market value from at least six months ago: treat the estimate as a rough guess.")
+          f"last club match {int(row['days_since_last_match'])} days before")
     print(f"Age {row['age']:.1f}, position {row['position']}")
-    print(f"Model estimate (next Transfermarkt valuation): {predicted_value:,.0f} EUR")
-    print(f"Current Transfermarkt value: {actual_value:,.0f} EUR")
-    print(f"Difference: {diff_pct:+.1f}% ({verdict})")
+    print(f"Transfermarkt value now: {now:,.0f} EUR")
+    print(f"Forecast for {next_snapshot(snapshot).date()}: {forecast:,.0f} EUR ({change_pct:+.1f}%)")
 
 
 if __name__ == "__main__":
